@@ -43,6 +43,12 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["src/urun_livekit"]
 
+# Hatchling excludes `.venv` from the sdist by default but not siblings
+# like `.venv-3.12`; a virtual environment in the source tree fails the
+# sdist build outright.
+[tool.hatch.build.targets.sdist]
+exclude = [".venv*"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
