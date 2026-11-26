@@ -768,7 +768,10 @@ async def test_malformed_frames_are_dropped_without_logging_payloads(
 
 
 @pytest.mark.asyncio
-async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub) -> None:
+@pytest.mark.parametrize(
+    "error", [aiohttp.ClientConnectionResetError(), ConnectionError("Connection lost")]
+)
+async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub, error: Exception) -> None:
     """A connection reset raised while sending surfaces as a retryable
     APIConnectionError — the same classification the receive side gets —
     instead of a fatal generic exception."""
@@ -778,14 +781,14 @@ async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub) -> Non
         """A socket that resets on send."""
 
         async def send_str(self, _data: str) -> None:
-            raise aiohttp.ClientConnectionResetError()
+            raise error
 
     session = model.session()
     try:
         append = {"type": "input_audio_buffer.append", "audio": ""}
         with pytest.raises(APIConnectionError) as exc_info:
             await session._send_ws_event(_ResetOnSend(), append)
-        assert isinstance(exc_info.value.__cause__, aiohttp.ClientConnectionError)
+        assert exc_info.value.__cause__ is error
         assert exc_info.value.retryable
     finally:
         await session.aclose()

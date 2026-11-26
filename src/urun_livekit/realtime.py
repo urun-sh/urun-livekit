@@ -455,7 +455,7 @@ class RealtimeSession(llm.RealtimeSession):
         fatal generic exit."""
         try:
             await ws_conn.send_str(json.dumps(event))
-        except aiohttp.ClientConnectionError as e:
+        except (aiohttp.ClientConnectionError, ConnectionError) as e:
             raise APIConnectionError(
                 "uRun realtime voice connection closed while sending"
             ) from e

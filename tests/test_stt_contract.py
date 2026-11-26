@@ -533,10 +533,11 @@ async def test_fake_hub_records_appends_sent_before_the_ack(hub: FakeHub) -> Non
             await ws.send_str(json.dumps(update))
             # Sent while the hub is still sleeping toward its ack.
             await ws.send_str(json.dumps({"type": "input_audio_buffer.append", "audio": ""}))
-            while True:
-                msg = json.loads((await ws.receive()).data)
-                if msg["type"] == "session.updated":
-                    break
+            async with asyncio.timeout(5):
+                while True:
+                    msg = json.loads((await ws.receive()).data)
+                    if msg["type"] == "session.updated":
+                        break
     assert ("session.update", False) in hub.wire
     assert ("input_audio_buffer.append", False) in hub.wire
 
