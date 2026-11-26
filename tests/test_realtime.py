@@ -4,10 +4,8 @@
 
 """Offline tests for ``urun_livekit.RealtimeModel``.
 
-Drive the real pinned ``AgentSession(llm=RealtimeModel())`` against a local
-WebSocket server speaking uRun's deployed realtime voice wire — the event
-sequence the receipt ``voice-agent-rt.JKUzSB`` recorded, scripted as fake
-inference:
+Drive ``AgentSession(llm=RealtimeModel())`` against a local WebSocket server
+that accepts microphone audio and streams a scripted reply:
 
 - ``wss://…/v1/realtime?model=voice-agent`` with bearer auth at upgrade
   time (wrong key → 401, wrong model → 404, both before the upgrade);
@@ -17,17 +15,12 @@ inference:
   included, and no client-side commit — the server's VAD owns the turn;
 - the server replies with ``response.created`` →
   ``response.output_audio.delta`` … → ``response.output_audio_transcript.done``
-  → ``response.done`` (status ``completed``), in the receipt's order, with
+  → ``response.done`` (status ``completed``), with
   ``input_audio_buffer.committed`` and ``speech_stopped`` arriving around
   the reply and never a ``speech_started``.
 
-What a green run proves: a scripted turn survives the real session's audio
-input → the adapter's continuous appends → the server-side VAD boundary →
-the streamed reply audio and transcript → the session's audio output, and
-the session closes cleanly. What it does NOT prove: the deployed server's
-behavior (no production probing — the receipt is the wire's source of
-truth), real model quality, or barge-in, which the wire gives no signal
-for.
+The tests check the audio delivered to the session's output, the transcript
+in its history, and closure of the WebSocket and generation streams.
 """
 
 from __future__ import annotations
@@ -216,7 +209,7 @@ class FakeVoiceHub:
         return ws
 
     async def _fire_turn(self, ws: web.WebSocketResponse, turn: dict) -> None:
-        """One scripted reply, in the receipt's event order."""
+        """Stream the events for one spoken reply."""
         rid = f"resp_{len(self.replies) + 1}"
         aid = f"item_{len(self.replies) + 1}_assistant"
         uid = f"item_{len(self.replies) + 1}_user"
