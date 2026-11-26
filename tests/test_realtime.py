@@ -1,0 +1,847 @@
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Offline tests for ``urun_livekit.RealtimeModel``.
+
+Drive the real pinned ``AgentSession(llm=RealtimeModel())`` against a local
+WebSocket server speaking uRun's deployed realtime voice wire — the event
+sequence the receipt ``voice-agent-rt.JKUzSB`` recorded, scripted as fake
+inference:
+
+- ``wss://…/v1/realtime?model=voice-agent`` with bearer auth at upgrade
+  time (wrong key → 401, wrong model → 404, both before the upgrade);
+- ``session.queued`` → ``session.created`` + ``conversation.created`` on
+  connect;
+- continuous ``input_audio_buffer.append`` from the client, silence
+  included, and no client-side commit — the server's VAD owns the turn;
+- the server replies with ``response.created`` →
+  ``response.output_audio.delta`` … → ``response.output_audio_transcript.done``
+  → ``response.done`` (status ``completed``), in the receipt's order, with
+  ``input_audio_buffer.committed`` and ``speech_stopped`` arriving around
+  the reply and never a ``speech_started``.
+
+What a green run proves: a scripted turn survives the real session's audio
+input → the adapter's continuous appends → the server-side VAD boundary →
+the streamed reply audio and transcript → the session's audio output, and
+the session closes cleanly. What it does NOT prove: the deployed server's
+behavior (no production probing — the receipt is the wire's source of
+truth), real model quality, or barge-in, which the wire gives no signal
+for.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import math
+import struct
+from collections import deque
+
+import aiohttp
+import pytest
+import pytest_asyncio
+from aiohttp import WSMsgType, web
+from livekit import rtc
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    llm,
+)
+from livekit.agents.voice import io
+
+from urun_livekit import RealtimeModel
+
+SPEECH_THRESHOLD_RMS = 100.0
+"""Above this an append counts as speech for the fake server's VAD."""
+
+INPUT_SAMPLE_RATE = 48_000
+"""The mic half runs at 48 kHz, so the adapter's resample to 24 kHz is exercised."""
+
+REPLY_SAMPLE_RATE = 24_000
+
+TRAILING_SILENCE_CHUNKS = 3
+"""Silence chunks (100 ms each) after speech before the server fires its reply."""
+
+INSTRUCTIONS = "Give short platform answers."
+
+
+def _speech_pcm(seconds: float, sample_rate: int = INPUT_SAMPLE_RATE) -> bytes:
+    """Deterministic speech: a 10-sample sawtooth period, well above the VAD gate."""
+    count = int(sample_rate * seconds)
+    return b"".join(
+        struct.pack("<h", int(8000 * ((i % 100) - 50) / 50)) for i in range(count)
+    )
+
+
+def _reply_pcm(seconds: float) -> bytes:
+    """Deterministic reply audio: a 100-sample sawtooth period so the exact
+    bytes can be matched at the session's audio output."""
+    count = int(REPLY_SAMPLE_RATE * seconds)
+    return b"".join(
+        struct.pack("<h", int(3000 * ((i % 100) - 50) / 50)) for i in range(count)
+    )
+
+
+def _rms(chunk: bytes) -> float:
+    samples = [
+        int.from_bytes(chunk[i : i + 2], "little", signed=True)
+        for i in range(0, len(chunk), 2)
+    ]
+    return math.sqrt(sum(x * x for x in samples) / max(len(samples), 1))
+
+
+class FakeVoiceHub:
+    """A local WebSocket server speaking uRun's realtime voice wire.
+
+    Scripted turns fire off the appended audio itself: speech chunks arm
+    the server's VAD, ``TRAILING_SILENCE_CHUNKS`` of trailing silence fire
+    the next scripted reply. Everything binds loopback only.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "voice-agent",
+        api_key: str = "test-urun-key",
+        turns: list[dict] | None = None,
+    ) -> None:
+        self.model = model
+        self.api_key = api_key
+        self.turns = list(
+            turns
+            or [
+                {
+                    "speech_seconds": 1.0,
+                    "transcript": "Platform seven.",
+                    "reply_seconds": 1.0,
+                }
+            ]
+        )
+        self.upgrades: list[dict] = []
+        self.wire: list[dict] = []
+        self.appended: list[bytes] = []
+        self.replies: list[str] = []
+        self.ws_closed = False
+        # chaos controls for the failure-handling tests
+        self.drop_connections: set[int] = set()
+        """Connection indexes (0-based) aborted right after their first append."""
+        self.garbage_frames = 0
+        """Malformed non-JSON text frames sent right after the handshake."""
+        self.drop_mid_reply = False
+        """Abort the transport two deltas into the first reply."""
+        self.extra_response = False
+        """Fire a complete second response before the first one finishes."""
+        self._runner: web.AppRunner | None = None
+        self._transport: asyncio.Transport | None = None
+        self.v1_url = ""
+
+    async def start(self) -> FakeVoiceHub:
+        app = web.Application()
+        app.router.add_get("/v1/realtime", self._handle)
+        self._runner = web.AppRunner(app)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, "127.0.0.1", 0)
+        await site.start()
+        host, port = self._runner.addresses[0][:2]
+        self.v1_url = f"http://{host}:{port}/v1"
+        return self
+
+    async def stop(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+
+    async def _handle(self, request: web.Request) -> web.StreamResponse:
+        auth = request.headers.get("Authorization")
+        self.upgrades.append(
+            {
+                "auth": auth,
+                "path": request.path,
+                "model": request.query.get("model"),
+                "intent": request.query.get("intent"),
+            }
+        )
+        if auth != f"Bearer {self.api_key}":
+            return web.Response(status=401, text="{}")
+        if request.query.get("model") != self.model:
+            return web.Response(status=404, text="{}")
+
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        self._transport = request.transport
+        conn_index = len(self.upgrades) - 1
+        speaking = False
+        silence_chunks = 0
+        turns = deque(self.turns)
+        dropped = False
+
+        await ws.send_str(json.dumps({"type": "session.queued"}))
+        await asyncio.sleep(0.01)
+        await ws.send_str(json.dumps({"type": "session.created", "session": {}}))
+        await ws.send_str(json.dumps({"type": "conversation.created", "conversation": {}}))
+        for _ in range(self.garbage_frames):
+            await ws.send_str("{{not-json-at-all")
+
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                break
+            event = json.loads(msg.data)
+            self.wire.append(event)
+            if event.get("type") != "input_audio_buffer.append":
+                continue
+            chunk = base64.b64decode(event["audio"])
+            self.appended.append(chunk)
+            if conn_index in self.drop_connections and not dropped:
+                # an abrupt transport abort: the client's next send hits a
+                # connection reset, its receive reports a closed socket
+                dropped = True
+                request.transport.abort()
+                break
+            loud = _rms(chunk) >= SPEECH_THRESHOLD_RMS
+            if not speaking and loud and turns:
+                speaking = True
+                silence_chunks = 0
+            elif speaking and not loud:
+                silence_chunks += 1
+                if silence_chunks >= TRAILING_SILENCE_CHUNKS:
+                    speaking = False
+                    silence_chunks = 0
+                    await self._fire_turn(ws, turns.popleft())
+        self.ws_closed = True
+        return ws
+
+    async def _fire_turn(self, ws: web.WebSocketResponse, turn: dict) -> None:
+        """One scripted reply, in the receipt's event order."""
+        rid = f"resp_{len(self.replies) + 1}"
+        aid = f"item_{len(self.replies) + 1}_assistant"
+        uid = f"item_{len(self.replies) + 1}_user"
+        self.replies.append(turn["transcript"])
+
+        pcm = _reply_pcm(turn["reply_seconds"])
+        step = REPLY_SAMPLE_RATE // 10 * 2  # 100 ms deltas
+
+        async def _send(event: dict) -> None:
+            await ws.send_str(json.dumps(event))
+
+        await _send({"type": "response.created", "response": {"id": rid, "status": "in_progress"}})
+        await _send({"type": "response.in_progress", "response_id": rid})
+        await _send(
+            {
+                "type": "response.output_item.added",
+                "response_id": rid,
+                "output_index": 0,
+                "item": {"id": aid, "type": "message", "role": "assistant"},
+            }
+        )
+        await _send(
+            {
+                "type": "conversation.item.added",
+                "previous_item_id": None,
+                "item": {"id": uid, "type": "message", "role": "user"},
+            }
+        )
+        await _send(
+            {
+                "type": "response.content_part.added",
+                "response_id": rid,
+                "item_id": aid,
+                "part": {"type": "audio"},
+            }
+        )
+        await _send({"type": "input_audio_buffer.committed", "item_id": uid})
+        await _send({"type": "input_audio_buffer.speech_stopped"})
+        deltas_sent = 0
+        for offset in range(0, len(pcm), step):
+            await _send(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": rid,
+                    "item_id": aid,
+                    "delta": base64.b64encode(pcm[offset : offset + step]).decode(),
+                }
+            )
+            deltas_sent += 1
+            if self.drop_mid_reply and deltas_sent == 2:
+                # kill the connection mid-reply, before transcript or done
+                self._transport.abort()
+                return
+            if self.extra_response and deltas_sent == 1:
+                # fire a full second response while the first never finishes
+                await self._send_second_response(ws)
+                return
+        await _send(
+            {
+                "type": "response.output_audio_transcript.done",
+                "response_id": rid,
+                "item_id": aid,
+                "transcript": turn["transcript"],
+            }
+        )
+        await _send({"type": "response.output_audio.done", "response_id": rid, "item_id": aid})
+        await _send(
+            {"type": "response.content_part.done", "response_id": rid, "item_id": aid}
+        )
+        await _send(
+            {
+                "type": "conversation.item.done",
+                "item": {"id": aid, "type": "message", "role": "assistant", "status": "completed"},
+            }
+        )
+        await _send(
+            {
+                "type": "response.output_item.done",
+                "response_id": rid,
+                "output_index": 0,
+                "item": {"id": aid, "type": "message", "role": "assistant", "status": "completed"},
+            }
+        )
+        await _send({"type": "response.done", "response": {"id": rid, "status": "completed"}})
+
+    async def _send_second_response(self, ws: web.WebSocketResponse) -> None:
+        """A complete response fired while the first one is still in flight."""
+        rid, aid = "resp_extra", "item_extra_assistant"
+        pcm = _reply_pcm(0.3)
+        step = REPLY_SAMPLE_RATE // 10 * 2
+
+        async def _send(event: dict) -> None:
+            await ws.send_str(json.dumps(event))
+
+        await _send({"type": "response.created", "response": {"id": rid, "status": "in_progress"}})
+        await _send(
+            {
+                "type": "response.output_item.added",
+                "response_id": rid,
+                "output_index": 0,
+                "item": {"id": aid, "type": "message", "role": "assistant"},
+            }
+        )
+        await _send(
+            {
+                "type": "response.content_part.added",
+                "response_id": rid,
+                "item_id": aid,
+                "part": {"type": "audio"},
+            }
+        )
+        for offset in range(0, len(pcm), step):
+            await _send(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": rid,
+                    "item_id": aid,
+                    "delta": base64.b64encode(pcm[offset : offset + step]).decode(),
+                }
+            )
+        await _send(
+            {
+                "type": "response.output_audio_transcript.done",
+                "response_id": rid,
+                "item_id": aid,
+                "transcript": "Interrupting reply.",
+            }
+        )
+        await _send(
+            {
+                "type": "response.output_item.done",
+                "response_id": rid,
+                "output_index": 0,
+                "item": {
+                    "id": aid,
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                },
+            }
+        )
+        await _send({"type": "response.done", "response": {"id": rid, "status": "completed"}})
+
+
+# -- the AgentSession harness (the offline recorded-turn pattern) ------------
+
+
+class QueuedAudioInput(io.AudioInput):
+    """A mic-shaped input the harness feeds recorded chunks into."""
+
+    def __init__(self) -> None:
+        super().__init__(label="scripted-mic", source=None)
+        self._queue: asyncio.Queue[rtc.AudioFrame | None] = asyncio.Queue(maxsize=64)
+
+    async def __anext__(self) -> rtc.AudioFrame:
+        item = await self._queue.get()
+        if item is None:
+            raise StopAsyncIteration
+        return item
+
+    def push(self, frame: rtc.AudioFrame) -> None:
+        self._queue.put_nowait(frame)
+
+    def end(self) -> None:
+        self._queue.put_nowait(None)
+
+
+class CapturingSink(io.AudioOutput):
+    """An output sink that keeps every frame the session plays out."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            label="pcm-capture",
+            capabilities=io.AudioOutputCapabilities(pause=False),
+            next_in_chain=None,
+            sample_rate=None,
+        )
+        self.frames: list[rtc.AudioFrame] = []
+        self.segments: list[bytes] = []
+        self._segment: list[bytes] = []
+        self._segment_samples = 0
+        self._segment_sample_rate = REPLY_SAMPLE_RATE
+
+    async def capture_frame(self, frame: rtc.AudioFrame) -> None:
+        await super().capture_frame(frame)
+        self.frames.append(frame)
+        self._segment.append(frame.data.tobytes())
+        self._segment_samples += frame.samples_per_channel
+        self._segment_sample_rate = frame.sample_rate
+
+    def flush(self) -> None:
+        super().flush()
+        self._finish_segment(interrupted=False)
+
+    def clear_buffer(self) -> None:
+        self._finish_segment(interrupted=True)
+
+    def _finish_segment(self, *, interrupted: bool) -> None:
+        if not self._segment_samples:
+            return
+        self.segments.append(b"".join(self._segment))
+        self._segment = []
+        self.on_playback_finished(
+            playback_position=self._segment_samples / self._segment_sample_rate,
+            interrupted=interrupted,
+        )
+        self._segment_samples = 0
+
+
+class Recorder:
+    """Session-event recorder with wait helpers for the harness's sequencing."""
+
+    def __init__(self, session: AgentSession) -> None:
+        self.finals: list[str] = []
+        self.assistant_items: list[str] = []
+        self.agent_states: list[str] = []
+        self.errors: list[Exception] = []
+        self.playouts = 0
+        self._events: dict[str, asyncio.Event] = {}
+
+        session.on("user_input_transcribed", self._on_final)
+        session.on("conversation_item_added", self._on_item)
+        session.on("agent_state_changed", self._on_state)
+        session.on("speech_created", self._on_speech)
+        session.on("error", self._on_error)
+
+    def _event(self, name: str) -> asyncio.Event:
+        if name not in self._events:
+            self._events[name] = asyncio.Event()
+        return self._events[name]
+
+    async def wait(self, name: str, target: int, timeout: float) -> None:
+        def _count() -> int:
+            value = getattr(self, name)
+            return len(value) if isinstance(value, list) else value
+
+        async def _until() -> None:
+            while _count() < target:
+                await asyncio.wait_for(self._event(name).wait(), timeout)
+                self._event(name).clear()
+
+        await asyncio.wait_for(_until(), timeout)
+
+    def _on_final(self, ev) -> None:  # noqa: ANN001 (pydantic event, not typed here)
+        if ev.is_final:
+            self.finals.append(ev.transcript)
+            self._event("finals").set()
+
+    def _on_item(self, ev) -> None:
+        item = ev.item
+        if getattr(item, "role", None) == "assistant" and getattr(item, "text_content", None):
+            self.assistant_items.append(item.text_content)
+            self._event("assistant_items").set()
+
+    def _on_state(self, ev) -> None:
+        self.agent_states.append(ev.new_state)
+
+    def _on_error(self, ev) -> None:
+        self.errors.append(ev.error)
+
+    def _on_speech(self, ev) -> None:
+        async def _playout() -> None:
+            await ev.speech_handle.wait_for_playout()
+            self.playouts += 1
+            self._event("playouts").set()
+
+        asyncio.create_task(_playout())
+
+
+async def _feed_turn(
+    mic: QueuedAudioInput, *, speech_seconds: float, lead_silence: float, tail_silence: float
+) -> None:
+    """One scripted turn: lead-in silence, speech, trailing silence for the
+    server's VAD — chunked at 100 ms, at the mic's own 48 kHz."""
+    chunk_samples = int(INPUT_SAMPLE_RATE * 0.1)
+    speech = _speech_pcm(speech_seconds)
+
+    async def _push(pcm: bytes) -> None:
+        for offset in range(0, len(pcm), chunk_samples * 2):
+            data = pcm[offset : offset + chunk_samples * 2]
+            mic.push(rtc.AudioFrame(data, INPUT_SAMPLE_RATE, 1, len(data) // 2))
+            await asyncio.sleep(0.01)
+
+    await _push(b"\x00\x00" * int(INPUT_SAMPLE_RATE * lead_silence))
+    await _push(speech)
+    await _push(b"\x00\x00" * int(INPUT_SAMPLE_RATE * tail_silence))
+
+
+@pytest_asyncio.fixture
+async def hub():
+    fake = await FakeVoiceHub().start()
+    try:
+        yield fake
+    finally:
+        await fake.stop()
+
+
+@pytest.mark.asyncio
+async def test_native_turn_and_closure(hub: FakeVoiceHub) -> None:
+    """One scripted turn through the real AgentSession: continuous appends,
+    the server's VAD boundary, the streamed reply audio and transcript, and
+    a clean close."""
+    model = RealtimeModel(model="voice-agent", api_key="test-urun-key", base_url=hub.v1_url)
+    mic = QueuedAudioInput()
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.input.audio = mic
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    await session.start(agent=Agent(instructions=INSTRUCTIONS))
+
+    turn = hub.turns[0]
+    await _feed_turn(mic, speech_seconds=turn["speech_seconds"], lead_silence=0.3, tail_silence=0.6)
+    await rec.wait("assistant_items", 1, timeout=30.0)
+    await rec.wait("playouts", 1, timeout=30.0)
+
+    mic.end()
+    await session.aclose()
+    await model.aclose()
+
+    # -- the upgrade: bearer key, the model on the URL, no transcription intent
+    assert hub.upgrades == [
+        {
+            "auth": "Bearer test-urun-key",
+            "path": "/v1/realtime",
+            "model": "voice-agent",
+            "intent": None,
+        }
+    ], hub.upgrades
+
+    # -- the client sent only continuous appends: no session.update, no
+    # client-side commit or clear — the server's VAD owns the turn
+    kinds = {event.get("type") for event in hub.wire}
+    assert kinds == {"input_audio_buffer.append"}, kinds
+
+    # -- the append is continuous and includes silence: lead-in and trailing
+    # silence reached the server alongside the speech
+    assert hub.appended, "no audio reached the realtime session"
+    chunk_bytes = REPLY_SAMPLE_RATE // 10 * 2  # 100 ms of 24 kHz mono PCM16
+    assert all(len(chunk) == chunk_bytes for chunk in hub.appended), [
+        len(chunk) for chunk in hub.appended
+    ]
+    silent = [chunk for chunk in hub.appended if _rms(chunk) < SPEECH_THRESHOLD_RMS]
+    assert len(silent) >= 6, f"expected silence alongside speech, got {len(silent)} silent appends"
+    assert _rms(hub.appended[0]) < SPEECH_THRESHOLD_RMS, (
+        "the first append was not the lead-in silence"
+    )
+
+    # -- the native turn: exactly one server reply, its transcript reached the
+    # session's history, and no user transcription exists to do it with
+    assert hub.replies == [turn["transcript"]], hub.replies
+    assert rec.assistant_items == [turn["transcript"]], rec.assistant_items
+    assert rec.finals == [], rec.finals  # user_transcription=False, by wire
+    assert rec.errors == [], rec.errors
+
+    # -- the reply audio: real 24 kHz mono frames, one segment, the exact
+    # deterministic bytes the fake inference streamed
+    assert sink.frames, "the session produced no audio output"
+    assert all(frame.sample_rate == REPLY_SAMPLE_RATE for frame in sink.frames)
+    assert all(frame.num_channels == 1 for frame in sink.frames)
+    assert len(sink.segments) == 1, [len(s) for s in sink.segments]
+    assert sink.segments[0].startswith(_reply_pcm(turn["reply_seconds"]))
+
+    # -- closure: the adapter closed the WebSocket, and the session ran its
+    # state machine through the turn
+    assert hub.ws_closed
+    assert rec.agent_states, rec.agent_states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["key", "model"])
+async def test_upgrade_refusal_surfaces_loudly(hub: FakeVoiceHub, what: str) -> None:
+    """A refused upgrade (401 bad key, 404 unknown model) reaches the session
+    as a non-retryable APIStatusError before any audio flows."""
+    kwargs = {"api_key": "test-urun-key", "model": "voice-agent"}
+    status = 401 if what == "key" else 404
+    if what == "key":
+        kwargs["api_key"] = "wrong-key"
+    else:
+        kwargs["model"] = "wrong-model"
+
+    model = RealtimeModel(base_url=hub.v1_url, **kwargs)
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    got = asyncio.Event()
+    session.on("error", lambda ev: (errors.append(ev), got.set()))
+    try:
+        await asyncio.wait_for(got.wait(), timeout=10.0)
+    finally:
+        assert len(errors) == 1, errors
+        assert isinstance(errors[0].error, APIStatusError)
+        assert errors[0].error.status_code == status
+        assert not errors[0].recoverable
+        assert hub.appended == [], "audio was sent to a refused session"
+        with pytest.raises(APIStatusError):
+            await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unsupported_features_are_explicit_and_inert(hub: FakeVoiceHub) -> None:
+    """The capabilities the wire does not support are declared, and the
+    corresponding calls store locally or no-op without touching the wire."""
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+
+    caps = model.capabilities
+    assert caps.turn_detection and caps.audio_output
+    assert not caps.user_transcription
+    assert not caps.message_truncation
+    assert not caps.auto_tool_reply_generation
+    assert not caps.manual_function_calls
+    assert not caps.can_disable_turn_detection
+
+    session = model.session()
+    try:
+        for _ in range(100):
+            if hub.upgrades:
+                break
+            await asyncio.sleep(0.01)
+        assert hub.upgrades, "the session never connected"
+
+        # context sync stores locally and sends nothing
+        await session.update_instructions(INSTRUCTIONS)
+        await session.update_chat_ctx(llm.ChatContext())
+        await session.update_tools([])
+        session.update_options(tool_choice=None)
+        assert session._instructions == INSTRUCTIONS  # noqa: SLF001 (harness introspection)
+
+        # interruption, truncation and commit are inert no-ops
+        session.interrupt()
+        session.truncate(message_id="item_1_assistant", modalities=["audio"], audio_end_ms=500)
+        session.commit_audio()
+        session.clear_audio()
+
+        silence = rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400)
+        session.push_audio(silence)
+        await asyncio.sleep(0.05)
+
+        kinds = [event.get("type") for event in hub.wire]
+        assert kinds == ["input_audio_buffer.append"], kinds
+    finally:
+        await session.aclose()
+        await model.aclose()
+    assert hub.ws_closed
+
+
+# -- failure handling: drops, malformed frames, generation closure ----------
+
+_FAST_RETRY = APIConnectOptions(max_retry=1, retry_interval=0.2, timeout=5.0)
+
+
+async def _push_speech(session) -> None:
+    """One scripted utterance straight into a raw session: 1 s of speech and
+    the 0.3 s of trailing silence the fake server's VAD waits for."""
+    chunk_bytes = REPLY_SAMPLE_RATE // 10 * 2
+    for pcm in (
+        _speech_pcm(1.0, REPLY_SAMPLE_RATE),
+        b"\x00\x00" * int(REPLY_SAMPLE_RATE * 0.3),
+    ):
+        for offset in range(0, len(pcm), chunk_bytes):
+            data = pcm[offset : offset + chunk_bytes]
+            session.push_audio(rtc.AudioFrame(data, REPLY_SAMPLE_RATE, 1, len(data) // 2))
+            await asyncio.sleep(0.005)
+
+
+async def _drain_audio(generation) -> int:
+    """Consume a generation's audio to the end, counting the frames."""
+    frames = 0
+    async for message in generation.message_stream:
+        async for _frame in message.audio_stream:
+            frames += 1
+    return frames
+
+
+@pytest.mark.asyncio
+async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub) -> None:
+    """A connection reset on the send side is classified like the receive-side
+    drop — retryable — and each established connection gets its own retry
+    budget: two consecutive drops recover on the third connection, where the
+    scripted turn then completes."""
+    hub.drop_connections = {0, 1}
+    model = RealtimeModel(
+        api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY
+    )
+    mic = QueuedAudioInput()
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.input.audio = mic
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    await session.start(agent=Agent(instructions=INSTRUCTIONS))
+    turn = hub.turns[0]
+    await _feed_turn(mic, speech_seconds=turn["speech_seconds"], lead_silence=0.3, tail_silence=0.6)
+    await rec.wait("assistant_items", 1, timeout=30.0)
+    await rec.wait("playouts", 1, timeout=30.0)
+
+    mic.end()
+    await session.aclose()
+    await model.aclose()
+
+    # two drops, each retried with a fresh budget; the third connection serves
+    assert len(hub.upgrades) == 3, [u["model"] for u in hub.upgrades]
+    assert [error.recoverable for error in rec.errors] == [True, True], rec.errors
+    # the turn still completed end to end after the recovery
+    assert rec.assistant_items == [turn["transcript"]], rec.assistant_items
+    assert len(sink.segments) == 1
+    assert sink.segments[0].startswith(_reply_pcm(turn["reply_seconds"]))
+    assert hub.ws_closed
+
+
+@pytest.mark.asyncio
+async def test_malformed_frames_are_dropped_without_logging_payloads(
+    hub: FakeVoiceHub, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A malformed server frame is skipped — the session lives on and the raw
+    payload never reaches the logs."""
+    hub.garbage_frames = 2
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    mic = QueuedAudioInput()
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.input.audio = mic
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    with caplog.at_level(logging.DEBUG, logger="urun_livekit"):
+        await session.start(agent=Agent(instructions=INSTRUCTIONS))
+        turn = hub.turns[0]
+        await _feed_turn(
+            mic, speech_seconds=turn["speech_seconds"], lead_silence=0.3, tail_silence=0.6
+        )
+        await rec.wait("assistant_items", 1, timeout=30.0)
+        await rec.wait("playouts", 1, timeout=30.0)
+        mic.end()
+        await session.aclose()
+        await model.aclose()
+
+    # the session survived the malformed frames and completed the turn
+    assert rec.assistant_items == [turn["transcript"]], rec.assistant_items
+    assert rec.errors == [], rec.errors
+    # the malformed frames were dropped loudly but payload-free
+    payload = "not-json-at-all"
+    for record in caplog.records:
+        blob = record.getMessage() + "".join(str(arg) for arg in record.args)
+        blob += json.dumps(record.__dict__, default=str)
+        assert payload not in blob, f"payload leaked into a log record: {record.getMessage()}"
+
+
+@pytest.mark.asyncio
+async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub) -> None:
+    """A connection reset raised while sending surfaces as a retryable
+    APIConnectionError — the same classification the receive side gets —
+    instead of a fatal generic exception."""
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+
+    class _ResetOnSend:
+        """A socket that resets on send."""
+
+        async def send_str(self, _data: str) -> None:
+            raise aiohttp.ClientConnectionResetError()
+
+    session = model.session()
+    try:
+        append = {"type": "input_audio_buffer.append", "audio": ""}
+        with pytest.raises(APIConnectionError) as exc_info:
+            await session._send_ws_event(_ResetOnSend(), append)
+        assert isinstance(exc_info.value.__cause__, aiohttp.ClientConnectionError)
+        assert exc_info.value.retryable
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_generation_closes_when_connection_drops_mid_reply(hub: FakeVoiceHub) -> None:
+    """A drop two deltas into a reply ends the generation's streams instead of
+    leaving them open forever."""
+    hub.drop_mid_reply = True
+    model = RealtimeModel(
+        api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY
+    )
+    session = model.session()
+    generations: list = []
+    got_generation = asyncio.Event()
+    session.on("generation_created", lambda ev: (generations.append(ev), got_generation.set()))
+    try:
+        await _push_speech(session)
+        await asyncio.wait_for(got_generation.wait(), timeout=10.0)
+
+        # the reply never completed: the drain must terminate on its own with
+        # only the deltas that arrived before the drop
+        frames = await asyncio.wait_for(_drain_audio(generations[0]), timeout=5.0)
+        assert 0 < frames < 10, frames
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_new_response_closes_the_generation_it_replaces(hub: FakeVoiceHub) -> None:
+    """A second response.created while the first reply is unfinished closes the
+    first generation's streams, and the replacement completes normally."""
+    hub.extra_response = True
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    session = model.session()
+    generations: list = []
+    session.on("generation_created", generations.append)
+    try:
+        await _push_speech(session)
+        for _ in range(500):
+            if len(generations) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(generations) == 2, len(generations)
+
+        # the replaced generation's audio ends after the single delta that
+        # arrived before the replacement, not at the reply's full length
+        replaced_frames = await asyncio.wait_for(_drain_audio(generations[0]), timeout=5.0)
+        assert 0 < replaced_frames < 10, replaced_frames
+        # the replacement delivered its complete reply
+        replacement_frames = await asyncio.wait_for(_drain_audio(generations[1]), timeout=5.0)
+        assert replacement_frames == 3, replacement_frames
+    finally:
+        await session.aclose()
+        await model.aclose()
+    assert hub.ws_closed

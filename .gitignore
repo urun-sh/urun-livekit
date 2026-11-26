@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Tooling
+.venv/
+.pytest_cache/
+.ruff_cache/
+.uv/
+
+# Local credentials — committed templates may hold placeholder values only.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
