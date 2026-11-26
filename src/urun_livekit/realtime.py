@@ -575,8 +575,13 @@ class RealtimeSession(llm.RealtimeSession):
                 # tasks are always torn down and the socket is always closed
                 await utils.aio.cancel_and_wait(*tasks)
                 # on the failure paths this is the only close; after a graceful
-                # one it is a no-op on the already-closed socket
-                await ws_conn.close()
+                # one it is a no-op on the already-closed socket. Bounded for
+                # the same reason as the graceful close: a peer that never
+                # reads must not stall the teardown.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        ws_conn.close(), timeout=self._opts.conn_options.timeout
+                    )
                 # whether the run ended cleanly, on a drop, or on a retry,
                 # whatever reply was in flight is over: close its streams so
                 # consumers of the generation do not wait forever
