@@ -564,7 +564,13 @@ class RealtimeSession(llm.RealtimeSession):
                 # abort the TCP connection, discarding frames the peer has not
                 # read yet. The receive task returns on its own here — close()
                 # feeds it a closing message while it waits.
-                await ws_conn.close()
+                # Bounded so a peer that never completes the handshake cannot
+                # stall task teardown; on timeout the close's cancellation
+                # closes the socket and the block below tears down the tasks.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        ws_conn.close(), timeout=self._opts.conn_options.timeout
+                    )
             await utils.aio.cancel_and_wait(*tasks)
             # on the failure paths this is the only close; after a graceful one
             # it is a no-op on the already-closed socket

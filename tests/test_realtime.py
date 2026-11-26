@@ -129,6 +129,8 @@ class FakeVoiceHub:
         self.appended: list[bytes] = []
         self.replies: list[str] = []
         self.ws_closed = False
+        self.conn_closed: dict[int, bool] = {}
+        """Handler finished for connection index — its socket is done."""
         # chaos controls for the failure-handling tests
         self.drop_connections: set[int] = set()
         """Connection indexes (0-based) aborted right after their first append."""
@@ -196,6 +198,7 @@ class FakeVoiceHub:
             # right away, possibly mid-hello; a client gone before the hello
             # finishes is not a hub failure
             self.ws_closed = True
+            self.conn_closed[conn_index] = True
             return ws
 
         if conn_index in self.drop_before_traffic:
@@ -203,6 +206,7 @@ class FakeVoiceHub:
             # socket and the connection never carried a single send
             request.transport.abort()
             self.ws_closed = True
+            self.conn_closed[conn_index] = True
             return ws
 
         async for msg in ws:
@@ -231,6 +235,7 @@ class FakeVoiceHub:
                     silence_chunks = 0
                     await self._fire_turn(ws, turns.popleft())
         self.ws_closed = True
+        self.conn_closed[conn_index] = True
         return ws
 
     async def _fire_turn(self, ws: web.WebSocketResponse, turn: dict) -> None:
@@ -924,9 +929,17 @@ async def test_aclose_drains_queued_events_across_a_connection_loss(
         for _ in range(4):
             session.push_audio(rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400))
         await session.aclose()
+        # the graceful close handshake must be complete before the model tears
+        # down; the server replies a moment after aclose() unblocks, so poll
+        for _ in range(200):
+            if hub.conn_closed.get(1):
+                break
+            await asyncio.sleep(0.01)
+        replacement_closed = hub.conn_closed.get(1) is True
         await model.aclose()
 
     # the drain reconnected and delivered every queued append
+    assert replacement_closed, hub.conn_closed
     assert len(hub.upgrades) == 2, hub.upgrades
     assert len(hub.appended) == 5, len(hub.appended)
     assert hub.ws_closed
