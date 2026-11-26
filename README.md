@@ -19,3 +19,5 @@ Set `URUN_API_KEY` on the worker. The participant chooses their microphone in th
 `RealtimeModel` returns assistant transcripts, but not user transcripts. It does not support barge-in or function calling, and it does not send `Agent.instructions` or local chat history to the server.
 
 To run the offline suite: `uv pip install -e '.[dev]'` then `python -m pytest tests`.
+
+For a runnable end-to-end example — worker, local LiveKit server, room and microphone — see [examples/native-room](examples/native-room).

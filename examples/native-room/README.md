@@ -1,0 +1,164 @@
+# Native room example
+
+`agent.py` is a uRun voice agent in one file. It uses LiveKit Agents'
+standard room input and output: the agent subscribes to the linked
+participant's microphone, the session streams that audio to the uRun
+`voice-agent` endpoint, and the spoken reply is published back to the
+room. The uRun endpoint detects turns server-side, so there is no
+separate STT, LLM, TTS or VAD to configure, and no custom media bridge
+in the example.
+
+LiveKit Agents used here: 1.8.13 (`AgentServer`, `AgentSession`,
+`RoomIO` through `session.start(room=…)`). You need Python 3.12 or
+3.13.
+
+## 1. Install the package
+
+From the repository root:
+
+```sh
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e .
+source .venv/bin/activate
+```
+
+This installs `urun_livekit` and the pinned `livekit-agents==1.8.13`
+into the checkout's `.venv`, and activates it for the steps below.
+
+## 2. Get the pieces you need
+
+- **A uRun API key** — export it as `URUN_API_KEY` on the worker. Live
+  sessions send participant audio to the configured endpoint and may
+  incur charges.
+- **A LiveKit server** — for local development, run one in dev mode.
+  Install it with `brew install livekit` (macOS) or
+  `curl -sSL https://get.livekit.io | bash` (Linux), or run it with
+  Docker:
+
+  ```sh
+  docker run --rm -p 7880:7880 -p 7881:7881 -p 7882:7882/udp \
+    livekit/livekit-server --dev --bind 0.0.0.0
+  ```
+
+  Dev mode starts the server on `ws://localhost:7880` with the API key
+  `devkey` and secret `secret`.
+- **The LiveKit CLI** (`lk`) for tokens — install with
+  `brew install livekit-cli` (macOS) or
+  `curl -sSL https://get.livekit.io/cli | bash` (Linux).
+
+## 3. Run the worker
+
+From `examples/native-room`:
+
+```sh
+export LIVEKIT_URL=ws://localhost:7880
+export LIVEKIT_API_KEY=devkey
+export LIVEKIT_API_SECRET=secret
+export URUN_API_KEY=your-urun-key
+
+python agent.py dev
+```
+
+With the LiveKit CLI, `lk agent dev --deployment production
+examples/native-room/agent.py` from the repository root runs the same
+worker and adds automatic reload on file changes. Without
+`--deployment`, `lk agent dev` registers the worker under a random
+`dev-` deployment, which the dispatch commands below do not target.
+
+`dev` mode runs the worker with colored, detailed logging. In 1.8.13
+the Python CLI prints two deprecation notes for this command — they are
+expected; the matching LiveKit CLI commands are `lk agent dev` and
+`lk agent console`. When the log shows the worker registered, it is
+connected to the server and waiting for rooms:
+
+```text
+... "registered worker" ...
+```
+
+## 4. Join the room and speak
+
+The example sets no `agent_name`, so LiveKit dispatches the agent to
+every new room automatically: the first participant to join a room
+gets the agent. Pick any client that publishes a microphone.
+
+**Browser with microphone selection** — create a token, then join the
+room from [LiveKit Meet](https://meet.livekit.io):
+
+```sh
+lk token create \
+  --url ws://localhost:7880 \
+  --api-key devkey \
+  --api-secret secret \
+  --join --room demo --identity you --valid-for 24h
+```
+
+Open [meet.livekit.io](https://meet.livekit.io), choose the **Custom**
+tab, paste the server URL and token, and allow microphone access. Your
+browser picks the input device — choose your microphone in the
+browser's or the page's device controls. The agent joins the room,
+listens continuously, and replies by voice: speak, then pause, and the
+server commits the turn and sends the reply.
+
+**Terminal, without a browser** — `console` mode runs the agent
+against your local microphone and speakers directly, with no LiveKit
+server at all. It needs an extra dependency for audio capture:
+
+```sh
+uv pip install sounddevice
+python agent.py console
+```
+
+Pass `--list-devices` to list input and output devices, and
+`--input-device <id>` to pick a microphone other than the system
+default. `lk agent console` is the newer way to run the same mode.
+This example needs audio input: the uRun voice wire carries no text
+input, so typed text is never sent to the endpoint.
+
+**Dispatching explicitly** — automatic dispatch suits a 1:1 example;
+named agents are dispatched only when something asks for them. Change
+the decorator to `@server.rtc_session(agent_name="urun-voice")`,
+restart the worker, then either add `--agent urun-voice` to the
+`lk token create` command above, or dispatch to an existing room:
+
+```sh
+lk dispatch create \
+  --url ws://localhost:7880 \
+  --api-key devkey \
+  --api-secret secret \
+  --room demo --agent-name urun-voice
+```
+
+## 5. What to expect
+
+- The agent joins the room shortly after the first participant.
+- It subscribes to the participant's microphone and streams it to the
+  uRun endpoint continuously, silence included — the server runs its
+  own turn detection, so there is no push-to-talk or commit step.
+- The reply audio is published to the room; participants hear it
+  through their client's audio output.
+- Only assistant transcripts surface in the session's chat history;
+  the endpoint does not emit user transcripts.
+
+## Limitations
+
+The example inherits the adapter's capabilities as described in the
+repository [README](../../README.md): no barge-in, no function
+calling, no user transcription, and no synchronization of
+`Agent.instructions` or local chat history to the server — the
+endpoint binds its behavior at connect time.
+
+## Troubleshooting
+
+- **The worker does not register** — check `LIVEKIT_URL`,
+  `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` against the server's
+  key pair (dev mode: `devkey` / `secret`).
+- **The agent never joins the room** — confirm the worker log shows
+  `registered worker` before the first participant joins, and that
+  the token's room matches the room the client joins.
+- **`401` from the endpoint** — `URUN_API_KEY` is missing or wrong.
+  The example does not redial a failed connection
+  (`APIConnectOptions(max_retry=0)`), so restart the worker after
+  fixing credentials.
+- **No reply audio** — the server commits a turn only after speech
+  followed by a pause; steady background noise reads as continuous
+  speech, and silence never triggers a reply.
