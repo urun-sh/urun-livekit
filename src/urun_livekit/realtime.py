@@ -10,7 +10,7 @@ Implements uRun's deployed realtime voice wire on LiveKit's public
 whole turn: the client appends audio continuously, the server detects
 speech, commits the turn and streams the spoken reply back.
 
-The deployed wire (receipt ``voice-agent-rt.JKUzSB``):
+WebSocket protocol:
 
 - ``wss://<base>/v1/realtime?model=voice-agent``, bearer auth at upgrade
   time — the session's model is bound on the connect URL, so the adapter
@@ -21,25 +21,21 @@ The deployed wire (receipt ``voice-agent-rt.JKUzSB``):
   commit or clear;
 - server-driven turns: ``input_audio_buffer.committed`` and
   ``input_audio_buffer.speech_stopped`` arrive around the reply, whose
-  events follow the OpenAI Realtime API naming the receipt shows —
+  events include
   ``response.created`` … ``response.output_audio.delta``,
   ``response.output_audio_transcript.done``, ``response.done``.
 
-What the wire supports, and what it does not — the capabilities below are
-the honest list, not a best case:
+LiveKit adapter capabilities:
 
 - **Server turn detection** (``turn_detection=True``): the server commits
   turns and starts replies on its own.
 - **Direct audio output** (``audio_output=True``): reply audio streams
   back as ``response.output_audio.delta`` — no TTS leg.
-- **No user transcription** (``user_transcription=False``): the deployed
-  wire emits no input-transcription events, so the user's words never
-  reach the session's chat history.
-- **No interruption**: the receipt never shows
-  ``input_audio_buffer.speech_started``, so the adapter has no signal to
-  barge-in with. ``interrupt()`` is a logged no-op and
-  ``message_truncation=False`` — a spoken reply always plays out.
-- **No function calling**: the wire shows no function-call events;
+- **No user transcription** (``user_transcription=False``): the adapter
+  does not add user transcripts to the session's chat history.
+- **No interruption**: ``interrupt()`` does not cancel the reply and
+  ``message_truncation=False``.
+- **No function calling**: the adapter does not dispatch tool calls;
   ``auto_tool_reply_generation=False`` and ``manual_function_calls=False``.
 - **No mid-session context sync**: the server owns the conversation and
   binds its behavior at connect time; ``update_instructions``,
