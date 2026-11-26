@@ -449,6 +449,17 @@ class RealtimeSession(llm.RealtimeSession):
         self._report_connection_acquired(time.perf_counter() - t0)
         return ws
 
+    async def _send_ws_event(self, ws_conn: aiohttp.ClientWebSocketResponse, event: dict) -> None:
+        """Send one client event, classifying a connection reset on the way out
+        like the receive-side drop, so the retry budget applies instead of a
+        fatal generic exit."""
+        try:
+            await ws_conn.send_str(json.dumps(event))
+        except aiohttp.ClientConnectionError as e:
+            raise APIConnectionError(
+                "uRun realtime voice connection closed while sending"
+            ) from e
+
     async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
         closing = False
 
@@ -456,7 +467,7 @@ class RealtimeSession(llm.RealtimeSession):
         async def _send_task() -> None:
             nonlocal closing
             async for event in self._msg_ch:
-                await ws_conn.send_str(json.dumps(event))
+                await self._send_ws_event(ws_conn, event)
             closing = True
             await ws_conn.close()
 
@@ -479,11 +490,23 @@ class RealtimeSession(llm.RealtimeSession):
                 if self._closing:
                     # draining after aclose; the generation is already discarded
                     continue
-                event = json.loads(msg.data)
+                try:
+                    event = json.loads(msg.data)
+                except json.JSONDecodeError:
+                    # a malformed frame is dropped, never the session; the raw
+                    # payload is not logged
+                    logger.warning("dropping a malformed uRun realtime voice frame")
+                    continue
+                if not isinstance(event, dict):
+                    logger.warning("dropping a non-object uRun realtime voice frame")
+                    continue
                 try:
                     self._handle_event(event)
                 except Exception:
-                    logger.exception("failed to handle event", extra={"event": event})
+                    logger.exception(
+                        "failed to handle uRun realtime voice event",
+                        extra={"event_type": event.get("type")},
+                    )
 
         tasks = [
             asyncio.create_task(_send_task(), name="urun_realtime_send_task"),
@@ -496,6 +519,10 @@ class RealtimeSession(llm.RealtimeSession):
         finally:
             await utils.aio.cancel_and_wait(*tasks)
             await ws_conn.close()
+            # whether the run ended cleanly, on a drop, or on a retry, whatever
+            # reply was in flight is over: close its streams so consumers of
+            # the generation do not wait forever
+            self._close_current_generation("connection closed")
 
     # -- server events -------------------------------------------------------
 
@@ -539,6 +566,10 @@ class RealtimeSession(llm.RealtimeSession):
             logger.debug(f"unhandled uRun realtime voice event: {kind}")
 
     def _handle_response_created(self, event: dict) -> None:
+        if self._current_generation is not None:
+            # a new response replaces an unfinished one; close the old one so
+            # its consumers do not wait forever
+            self._close_current_generation("replaced by a new response")
         response = event.get("response") or {}
         generation = _ResponseGeneration(
             message_ch=Chan(),

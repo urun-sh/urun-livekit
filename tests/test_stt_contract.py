@@ -37,9 +37,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
+import time
 from collections.abc import Awaitable
 
+import aiohttp
 import pytest
 import pytest_asyncio
 from aiohttp import WSMsgType, web
@@ -50,6 +53,7 @@ from livekit.agents import (
     APIStatusError,
     stt,
 )
+from yarl import URL
 
 from urun_livekit import DEFAULT_MODEL, STT
 from urun_livekit.stt import _realtime_url
@@ -184,100 +188,123 @@ class FakeHub:
         # The transcript script is shared across sessions on this hub: a
         # reconnect continues where the dropped one left off.
         utterances = self.utterances
+        ack_task: asyncio.Task[None] | None = None
 
-        async for msg in ws:
-            if msg.type != WSMsgType.TEXT:
-                break
-            event = json.loads(msg.data)
-            kind = event.get("type")
-            self.wire.append((kind, acked))
-
-            if kind == "session.update":
-                session = event.get("session") or {}
-                audio_input = (session.get("audio") or {}).get("input") or {}
-                transcription = audio_input.get("transcription")
-                flat = session.get("input_audio_transcription")
-                model_claim = None
-                if isinstance(transcription, dict) and "model" in transcription:
-                    model_claim = transcription["model"]
-                elif isinstance(flat, dict) and "model" in flat:
-                    model_claim = flat["model"]
-                if model_claim is not None:
-                    # The session is bound to its model at upgrade time.
-                    await self._refuse(
-                        ws,
-                        "input_audio_transcription.model",
-                        "a session.update must not name a transcription model",
-                    )
+        try:
+            async for msg in ws:
+                if msg.type != WSMsgType.TEXT:
                     break
-                if self.appended and not self.session_updates:
-                    # An append reached the server before any update: the
-                    # session locked as plain realtime; refuse the update.
-                    await self._refuse(ws, "session.type", "audio appended before configuration")
-                    break
-                self.session_updates.append(event)
-                if self.stall_ack:
-                    continue
-                if self.ack_delay:
-                    await asyncio.sleep(self.ack_delay)
-                acked = True
-                await ws.send_str(json.dumps({"type": "session.updated"}))
+                event = json.loads(msg.data)
+                kind = event.get("type")
+                self.wire.append((kind, acked))
 
-            elif kind == "input_audio_buffer.append":
-                self.appended.append(base64.b64decode(event["audio"]))
-
-            elif kind == "input_audio_buffer.commit":
-                self.commits += 1
-                if self.close_before_final:
-                    await ws.close()
-                    break
-                if self.lane_failure:
-                    # The GA lane-fault event: the committed item gets NO
-                    # completed transcript.
-                    await ws.send_str(
-                        json.dumps(
-                            {
-                                "type": "conversation.item.input_audio_transcription.failed",
-                                "item_id": f"item_{self.commits}",
-                                "error": {
-                                    "type": "server_error",
-                                    "code": "turn_lane_fault",
-                                    "message": "the transcription lane failed",
-                                },
-                            }
+                if kind == "session.update":
+                    session = event.get("session") or {}
+                    audio_input = (session.get("audio") or {}).get("input") or {}
+                    transcription = audio_input.get("transcription")
+                    flat = session.get("input_audio_transcription")
+                    model_claim = None
+                    if isinstance(transcription, dict) and "model" in transcription:
+                        model_claim = transcription["model"]
+                    elif isinstance(flat, dict) and "model" in flat:
+                        model_claim = flat["model"]
+                    if model_claim is not None:
+                        # The session is bound to its model at upgrade time.
+                        await self._refuse(
+                            ws,
+                            "input_audio_transcription.model",
+                            "a session.update must not name a transcription model",
                         )
-                    )
-                elif self.drop_transcript:
-                    # A completed event with no transcript field at all.
-                    await ws.send_str(
-                        json.dumps(
-                            {"type": "conversation.item.input_audio_transcription.completed"}
+                        break
+                    if self.appended and not self.session_updates:
+                        # An append reached the server before any update: the
+                        # session locked as plain realtime; refuse the update.
+                        await self._refuse(
+                            ws, "session.type", "audio appended before configuration"
                         )
-                    )
-                elif utterances:
-                    deltas, final_text = utterances.pop(0)
-                    if self.final_delay:
-                        await asyncio.sleep(self.final_delay)
-                    for delta in deltas:
+                        break
+                    self.session_updates.append(event)
+                    if self.stall_ack:
+                        continue
+
+                    async def _ack() -> None:
+                        # The ack runs as its own task so the read loop keeps
+                        # reading while it sleeps: an append the client sends
+                        # during the delay is recorded with acked=False, which
+                        # is what the no-audio-before-ack test reads off the
+                        # wire log. A synchronous sleep here would hide it.
+                        nonlocal acked
+                        if self.ack_delay:
+                            await asyncio.sleep(self.ack_delay)
+                        acked = True
+                        await ws.send_str(json.dumps({"type": "session.updated"}))
+
+                    ack_task = asyncio.create_task(_ack())
+
+                elif kind == "input_audio_buffer.append":
+                    self.appended.append(base64.b64decode(event["audio"]))
+
+                elif kind == "input_audio_buffer.commit":
+                    self.commits += 1
+                    if self.close_before_final:
+                        await ws.close()
+                        break
+                    if self.lane_failure:
+                        # The GA lane-fault event: the committed item gets NO
+                        # completed transcript.
                         await ws.send_str(
                             json.dumps(
                                 {
-                                    "type": "conversation.item.input_audio_transcription.delta",
-                                    "delta": delta,
+                                    "type": "conversation.item.input_audio_transcription.failed",
+                                    "item_id": f"item_{self.commits}",
+                                    "error": {
+                                        "type": "server_error",
+                                        "code": "turn_lane_fault",
+                                        "message": "the transcription lane failed",
+                                    },
                                 }
                             )
                         )
-                    await ws.send_str(
-                        json.dumps(
-                            {
-                                "type": "conversation.item.input_audio_transcription.completed",
-                                "transcript": final_text,
-                            }
+                    elif self.drop_transcript:
+                        # A completed event with no transcript field at all.
+                        await ws.send_str(
+                            json.dumps(
+                                {"type": "conversation.item.input_audio_transcription.completed"}
+                            )
                         )
-                    )
-                if self.close_after_final and self.commits >= self.close_after_final:
-                    await ws.close()
-                    break
+                    elif utterances:
+                        deltas, final_text = utterances.pop(0)
+                        if self.final_delay:
+                            await asyncio.sleep(self.final_delay)
+                        for delta in deltas:
+                            await ws.send_str(
+                                json.dumps(
+                                    {
+                                        "type": "conversation.item.input_audio_transcription.delta",
+                                        "delta": delta,
+                                    }
+                                )
+                            )
+                        await ws.send_str(
+                            json.dumps(
+                                {
+                                    "type": "conversation.item.input_audio_transcription.completed",
+                                    "transcript": final_text,
+                                }
+                            )
+                        )
+                    if self.close_after_final and self.commits >= self.close_after_final:
+                        await ws.close()
+                        break
+        finally:
+            # A handler that exits with a pending ack (a refusal, a close,
+            # the client leaving) cancels it: the task must not outlive the
+            # session it was created for.
+            if ack_task is not None and not ack_task.done():
+                ack_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await ack_task
+
         return ws
 
     def _refuse(self, ws: web.WebSocketResponse, param: str, message: str) -> Awaitable[None]:
@@ -477,6 +504,44 @@ async def test_no_audio_reaches_the_server_before_the_ack(hub: FakeHub, make_stt
 
 
 @pytest.mark.asyncio
+async def test_fake_hub_records_appends_sent_before_the_ack(hub: FakeHub) -> None:
+    """The hub's delayed ack runs while it keeps reading: an append sent
+    between ``session.update`` and ``session.updated`` is recorded with
+    ``acked=False`` — which is what lets the no-audio-before-ack test
+    actually catch a violation instead of reading it back as acked."""
+    hub.ack_delay = 0.4
+    update = {
+        "type": "session.update",
+        "session": {
+            "type": "transcription",
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcm", "rate": 24000},
+                    "transcription": {"language": "en"},
+                    "turn_detection": None,
+                }
+            },
+        },
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.ws_connect(
+            URL(_realtime_url(hub.url, MODEL), encoded=True),
+            headers={"Authorization": f"Bearer {API_KEY}"},
+        ) as ws:
+            created = json.loads((await ws.receive()).data)
+            assert created["type"] == "session.created"
+            await ws.send_str(json.dumps(update))
+            # Sent while the hub is still sleeping toward its ack.
+            await ws.send_str(json.dumps({"type": "input_audio_buffer.append", "audio": ""}))
+            while True:
+                msg = json.loads((await ws.receive()).data)
+                if msg["type"] == "session.updated":
+                    break
+    assert ("session.update", False) in hub.wire
+    assert ("input_audio_buffer.append", False) in hub.wire
+
+
+@pytest.mark.asyncio
 async def test_stalled_ack_fails_loudly_at_clean_end(
     hub: FakeHub, make_stt, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -490,6 +555,48 @@ async def test_stalled_ack_fails_loudly_at_clean_end(
     with pytest.raises(APIConnectionError) as exc_info:
         await collect_finals(stream)
     assert "held-back" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_failure_before_ack_surfaces_promptly(hub: FakeHub, make_stt) -> None:
+    """A connection that dies before the configuration ack fails the stream
+    at once — the sender parked on the ack wait is woken by the receiver's
+    recorded failure instead of outliving the full drain timeout."""
+    hub.drop_before_ack = True
+    stream = make_stt(hub).stream(conn_options=_conn_options())
+    stream.push_frame(_frame(0.2))
+    stream.end_input()
+    # Let the sender park on the ack wait before the hub closes.
+    await asyncio.sleep(0.2)
+    hub.drop_gate.set()
+
+    started = time.monotonic()
+    with pytest.raises(APIConnectionError) as exc_info:
+        await collect_finals(stream)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"the failure took {elapsed:.2f}s to surface"
+    # The held audio was never sent, so the failure stays retryable: a
+    # fresh session can still deliver it.
+    assert exc_info.value.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_retry_after_failure_before_ack_re_delivers_held_audio(
+    hub: FakeHub, make_stt
+) -> None:
+    """The failure-before-ack wake must not mask unsent audio: with retry
+    budget left, the held-back frame rides the fresh session and the
+    utterance still arrives."""
+    hub.drop_before_ack = True
+    stream = make_stt(hub).stream(conn_options=_conn_options(max_retry=3, retry_interval=0.05))
+    stream.push_frame(_frame(0.2))
+    stream.end_input()
+    # Let the sender park on the ack wait before the hub closes.
+    await asyncio.sleep(0.2)
+    hub.drop_gate.set()
+
+    assert await collect_finals(stream) == ["platform"]
+    assert len(hub.upgrades) >= 2
 
 
 # -- endings: clean, ambiguous, cancelled --------------------------------

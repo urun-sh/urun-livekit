@@ -555,15 +555,24 @@ class UrunRealtimeStream(stt.RecognizeStream):
         except Exception as e:
             self._fail(e)
         else:
-            if not self._input_ended or self._finals_received < self._commits_sent:
+            if (
+                not self._input_ended
+                or not self._acked
+                or self._finals_received < self._commits_sent
+            ):
                 # Classified by `_fail`: a turn in flight is ambiguous, an
-                # idle connection loss is retryable.
+                # idle connection loss or a close before the configuration
+                # ack (held audio was never sent) is retryable.
                 self._fail(ConnectionError("uRun realtime session closed unexpectedly"))
         finally:
             # Whatever happened, wake the sender and the clean-end wait so
-            # both can observe the failure instead of hanging on it.
+            # both can observe the failure instead of hanging on it. The
+            # ack event releases a sender parked on the configuration
+            # wait, so a failure recorded here is seen at once rather
+            # than after the held-audio drain timeout.
             self._wakeup.set()
             self._final_event.set()
+            self._ack_event.set()
 
     def _session_update(self) -> dict:
         """The transcription ``session.update``: no nested model, no server VAD."""

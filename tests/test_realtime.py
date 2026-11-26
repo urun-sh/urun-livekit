@@ -35,15 +35,24 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import math
 import struct
 from collections import deque
 
+import aiohttp
 import pytest
 import pytest_asyncio
 from aiohttp import WSMsgType, web
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, APIStatusError, llm
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    APIConnectionError,
+    APIConnectOptions,
+    APIStatusError,
+    llm,
+)
 from livekit.agents.voice import io
 
 from urun_livekit import RealtimeModel
@@ -119,7 +128,17 @@ class FakeVoiceHub:
         self.appended: list[bytes] = []
         self.replies: list[str] = []
         self.ws_closed = False
+        # chaos controls for the failure-handling tests
+        self.drop_connections: set[int] = set()
+        """Connection indexes (0-based) aborted right after their first append."""
+        self.garbage_frames = 0
+        """Malformed non-JSON text frames sent right after the handshake."""
+        self.drop_mid_reply = False
+        """Abort the transport two deltas into the first reply."""
+        self.extra_response = False
+        """Fire a complete second response before the first one finishes."""
         self._runner: web.AppRunner | None = None
+        self._transport: asyncio.Transport | None = None
         self.v1_url = ""
 
     async def start(self) -> FakeVoiceHub:
@@ -154,14 +173,19 @@ class FakeVoiceHub:
 
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        self._transport = request.transport
+        conn_index = len(self.upgrades) - 1
         speaking = False
         silence_chunks = 0
         turns = deque(self.turns)
+        dropped = False
 
         await ws.send_str(json.dumps({"type": "session.queued"}))
         await asyncio.sleep(0.01)
         await ws.send_str(json.dumps({"type": "session.created", "session": {}}))
         await ws.send_str(json.dumps({"type": "conversation.created", "conversation": {}}))
+        for _ in range(self.garbage_frames):
+            await ws.send_str("{{not-json-at-all")
 
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
@@ -172,6 +196,12 @@ class FakeVoiceHub:
                 continue
             chunk = base64.b64decode(event["audio"])
             self.appended.append(chunk)
+            if conn_index in self.drop_connections and not dropped:
+                # an abrupt transport abort: the client's next send hits a
+                # connection reset, its receive reports a closed socket
+                dropped = True
+                request.transport.abort()
+                break
             loud = _rms(chunk) >= SPEECH_THRESHOLD_RMS
             if not speaking and loud and turns:
                 speaking = True
@@ -225,6 +255,7 @@ class FakeVoiceHub:
         )
         await _send({"type": "input_audio_buffer.committed", "item_id": uid})
         await _send({"type": "input_audio_buffer.speech_stopped"})
+        deltas_sent = 0
         for offset in range(0, len(pcm), step):
             await _send(
                 {
@@ -234,6 +265,15 @@ class FakeVoiceHub:
                     "delta": base64.b64encode(pcm[offset : offset + step]).decode(),
                 }
             )
+            deltas_sent += 1
+            if self.drop_mid_reply and deltas_sent == 2:
+                # kill the connection mid-reply, before transcript or done
+                self._transport.abort()
+                return
+            if self.extra_response and deltas_sent == 1:
+                # fire a full second response while the first never finishes
+                await self._send_second_response(ws)
+                return
         await _send(
             {
                 "type": "response.output_audio_transcript.done",
@@ -258,6 +298,64 @@ class FakeVoiceHub:
                 "response_id": rid,
                 "output_index": 0,
                 "item": {"id": aid, "type": "message", "role": "assistant", "status": "completed"},
+            }
+        )
+        await _send({"type": "response.done", "response": {"id": rid, "status": "completed"}})
+
+    async def _send_second_response(self, ws: web.WebSocketResponse) -> None:
+        """A complete response fired while the first one is still in flight."""
+        rid, aid = "resp_extra", "item_extra_assistant"
+        pcm = _reply_pcm(0.3)
+        step = REPLY_SAMPLE_RATE // 10 * 2
+
+        async def _send(event: dict) -> None:
+            await ws.send_str(json.dumps(event))
+
+        await _send({"type": "response.created", "response": {"id": rid, "status": "in_progress"}})
+        await _send(
+            {
+                "type": "response.output_item.added",
+                "response_id": rid,
+                "output_index": 0,
+                "item": {"id": aid, "type": "message", "role": "assistant"},
+            }
+        )
+        await _send(
+            {
+                "type": "response.content_part.added",
+                "response_id": rid,
+                "item_id": aid,
+                "part": {"type": "audio"},
+            }
+        )
+        for offset in range(0, len(pcm), step):
+            await _send(
+                {
+                    "type": "response.output_audio.delta",
+                    "response_id": rid,
+                    "item_id": aid,
+                    "delta": base64.b64encode(pcm[offset : offset + step]).decode(),
+                }
+            )
+        await _send(
+            {
+                "type": "response.output_audio_transcript.done",
+                "response_id": rid,
+                "item_id": aid,
+                "transcript": "Interrupting reply.",
+            }
+        )
+        await _send(
+            {
+                "type": "response.output_item.done",
+                "response_id": rid,
+                "output_index": 0,
+                "item": {
+                    "id": aid,
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                },
             }
         )
         await _send({"type": "response.done", "response": {"id": rid, "status": "completed"}})
@@ -560,6 +658,189 @@ async def test_unsupported_features_are_explicit_and_inert(hub: FakeVoiceHub) ->
 
         kinds = [event.get("type") for event in hub.wire]
         assert kinds == ["input_audio_buffer.append"], kinds
+    finally:
+        await session.aclose()
+        await model.aclose()
+    assert hub.ws_closed
+
+
+# -- failure handling: drops, malformed frames, generation closure ----------
+
+_FAST_RETRY = APIConnectOptions(max_retry=1, retry_interval=0.2, timeout=5.0)
+
+
+async def _push_speech(session) -> None:
+    """One scripted utterance straight into a raw session: 1 s of speech and
+    the 0.3 s of trailing silence the fake server's VAD waits for."""
+    chunk_bytes = REPLY_SAMPLE_RATE // 10 * 2
+    for pcm in (
+        _speech_pcm(1.0, REPLY_SAMPLE_RATE),
+        b"\x00\x00" * int(REPLY_SAMPLE_RATE * 0.3),
+    ):
+        for offset in range(0, len(pcm), chunk_bytes):
+            data = pcm[offset : offset + chunk_bytes]
+            session.push_audio(rtc.AudioFrame(data, REPLY_SAMPLE_RATE, 1, len(data) // 2))
+            await asyncio.sleep(0.005)
+
+
+async def _drain_audio(generation) -> int:
+    """Consume a generation's audio to the end, counting the frames."""
+    frames = 0
+    async for message in generation.message_stream:
+        async for _frame in message.audio_stream:
+            frames += 1
+    return frames
+
+
+@pytest.mark.asyncio
+async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub) -> None:
+    """A connection reset on the send side is classified like the receive-side
+    drop — retryable — and each established connection gets its own retry
+    budget: two consecutive drops recover on the third connection, where the
+    scripted turn then completes."""
+    hub.drop_connections = {0, 1}
+    model = RealtimeModel(
+        api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY
+    )
+    mic = QueuedAudioInput()
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.input.audio = mic
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    await session.start(agent=Agent(instructions=INSTRUCTIONS))
+    turn = hub.turns[0]
+    await _feed_turn(mic, speech_seconds=turn["speech_seconds"], lead_silence=0.3, tail_silence=0.6)
+    await rec.wait("assistant_items", 1, timeout=30.0)
+    await rec.wait("playouts", 1, timeout=30.0)
+
+    mic.end()
+    await session.aclose()
+    await model.aclose()
+
+    # two drops, each retried with a fresh budget; the third connection serves
+    assert len(hub.upgrades) == 3, [u["model"] for u in hub.upgrades]
+    assert [error.recoverable for error in rec.errors] == [True, True], rec.errors
+    # the turn still completed end to end after the recovery
+    assert rec.assistant_items == [turn["transcript"]], rec.assistant_items
+    assert len(sink.segments) == 1
+    assert sink.segments[0].startswith(_reply_pcm(turn["reply_seconds"]))
+    assert hub.ws_closed
+
+
+@pytest.mark.asyncio
+async def test_malformed_frames_are_dropped_without_logging_payloads(
+    hub: FakeVoiceHub, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A malformed server frame is skipped — the session lives on and the raw
+    payload never reaches the logs."""
+    hub.garbage_frames = 2
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    mic = QueuedAudioInput()
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.input.audio = mic
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    with caplog.at_level(logging.DEBUG, logger="urun_livekit"):
+        await session.start(agent=Agent(instructions=INSTRUCTIONS))
+        turn = hub.turns[0]
+        await _feed_turn(
+            mic, speech_seconds=turn["speech_seconds"], lead_silence=0.3, tail_silence=0.6
+        )
+        await rec.wait("assistant_items", 1, timeout=30.0)
+        await rec.wait("playouts", 1, timeout=30.0)
+        mic.end()
+        await session.aclose()
+        await model.aclose()
+
+    # the session survived the malformed frames and completed the turn
+    assert rec.assistant_items == [turn["transcript"]], rec.assistant_items
+    assert rec.errors == [], rec.errors
+    # the malformed frames were dropped loudly but payload-free
+    payload = "not-json-at-all"
+    for record in caplog.records:
+        blob = record.getMessage() + "".join(str(arg) for arg in record.args)
+        blob += json.dumps(record.__dict__, default=str)
+        assert payload not in blob, f"payload leaked into a log record: {record.getMessage()}"
+
+
+@pytest.mark.asyncio
+async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub) -> None:
+    """A connection reset raised while sending surfaces as a retryable
+    APIConnectionError — the same classification the receive side gets —
+    instead of a fatal generic exception."""
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+
+    class _ResetOnSend:
+        """A socket that resets on send."""
+
+        async def send_str(self, _data: str) -> None:
+            raise aiohttp.ClientConnectionResetError()
+
+    session = model.session()
+    try:
+        append = {"type": "input_audio_buffer.append", "audio": ""}
+        with pytest.raises(APIConnectionError) as exc_info:
+            await session._send_ws_event(_ResetOnSend(), append)
+        assert isinstance(exc_info.value.__cause__, aiohttp.ClientConnectionError)
+        assert exc_info.value.retryable
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_generation_closes_when_connection_drops_mid_reply(hub: FakeVoiceHub) -> None:
+    """A drop two deltas into a reply ends the generation's streams instead of
+    leaving them open forever."""
+    hub.drop_mid_reply = True
+    model = RealtimeModel(
+        api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY
+    )
+    session = model.session()
+    generations: list = []
+    got_generation = asyncio.Event()
+    session.on("generation_created", lambda ev: (generations.append(ev), got_generation.set()))
+    try:
+        await _push_speech(session)
+        await asyncio.wait_for(got_generation.wait(), timeout=10.0)
+
+        # the reply never completed: the drain must terminate on its own with
+        # only the deltas that arrived before the drop
+        frames = await asyncio.wait_for(_drain_audio(generations[0]), timeout=5.0)
+        assert 0 < frames < 10, frames
+    finally:
+        await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_new_response_closes_the_generation_it_replaces(hub: FakeVoiceHub) -> None:
+    """A second response.created while the first reply is unfinished closes the
+    first generation's streams, and the replacement completes normally."""
+    hub.extra_response = True
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    session = model.session()
+    generations: list = []
+    session.on("generation_created", generations.append)
+    try:
+        await _push_speech(session)
+        for _ in range(500):
+            if len(generations) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert len(generations) == 2, len(generations)
+
+        # the replaced generation's audio ends after the single delta that
+        # arrived before the replacement, not at the reply's full length
+        replaced_frames = await asyncio.wait_for(_drain_audio(generations[0]), timeout=5.0)
+        assert 0 < replaced_frames < 10, replaced_frames
+        # the replacement delivered its complete reply
+        replacement_frames = await asyncio.wait_for(_drain_audio(generations[1]), timeout=5.0)
+        assert replacement_frames == 3, replacement_frames
     finally:
         await session.aclose()
         await model.aclose()
