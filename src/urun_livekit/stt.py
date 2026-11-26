@@ -31,7 +31,7 @@ The design points that make it a drop-in ``stt=...`` for an
   Only nonempty turns are committed, which also makes the natural
   ``flush()`` followed by ``end_input()`` sequence a single commit, not
   two.
-- **Honest endings.** A clean input end waits, bounded, for the
+- **Stream closure.** A clean input end waits, bounded, for the
   trailing final. An ambiguous delivery — a connection that drops with
   audio the server may or may not have heard, a commit whose final
   never arrives — fails loudly instead of replaying audio or emitting
