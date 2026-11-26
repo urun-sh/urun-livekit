@@ -51,6 +51,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from urllib.parse import quote_plus, urlparse, urlunparse
 
@@ -235,6 +236,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._instructions: str | None = None
 
         self._msg_ch: Chan[dict] = Chan()
+        # the event the send task pulled off the channel but has not sent yet —
+        # parked while the write is in flight so a dying socket (or a cancelled
+        # send task) cannot drop an event the channel no longer holds
+        self._pending_send: dict | None = None
         self._input_resampler: rtc.AudioResampler | None = None
         # 100 ms appends, silence included — the server's VAD owns the turn
         self._bstream = utils.audio.AudioByteStream(
@@ -382,11 +387,29 @@ class RealtimeSession(llm.RealtimeSession):
     async def _main_task(self) -> None:
         num_retries = 0
         max_retries = self._opts.conn_options.max_retry
-        while not self._msg_ch.closed:
+
+        def on_send_progress() -> None:
+            # the connection carried a send, so it served the session — renew
+            # the retry budget. Resetting on connect instead would spend the
+            # budget again on every reconnect even when a connection dies
+            # before its first send, retrying forever despite max_retry.
+            nonlocal num_retries
+            num_retries = 0
+
+        def work_pending() -> bool:
+            # aclose() closes the channel while buffered events may still be
+            # queued; keep the loop alive until the queue is drained (or the
+            # retry budget dies loudly instead of silently dropping them)
+            return (
+                not self._msg_ch.closed
+                or not self._msg_ch.empty()
+                or self._pending_send is not None
+            )
+
+        while work_pending():
             try:
                 ws_conn = await self._create_ws_conn()
-                num_retries = 0
-                await self._run_ws(ws_conn)
+                await self._run_ws(ws_conn, on_send_progress)
             except APIError as e:
                 if max_retries == 0 or not e.retryable:
                     self._emit_error(e, recoverable=False)
@@ -451,21 +474,38 @@ class RealtimeSession(llm.RealtimeSession):
         fatal generic exit."""
         try:
             await ws_conn.send_str(json.dumps(event))
-        except aiohttp.ClientConnectionError as e:
+        except (aiohttp.ClientConnectionError, ConnectionError) as e:
             raise APIConnectionError(
                 "uRun realtime voice connection closed while sending"
             ) from e
 
-    async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
+    async def _run_ws(
+        self, ws_conn: aiohttp.ClientWebSocketResponse, on_send_progress: Callable[[], None]
+    ) -> None:
         closing = False
 
         @utils.log_exceptions(logger=logger)
         async def _send_task() -> None:
             nonlocal closing
-            async for event in self._msg_ch:
+
+            async def _send_one(event: dict) -> None:
+                # park the event before sending and clear it only after the
+                # send succeeded: a send that dies (or is cancelled mid-write)
+                # leaves the event parked, and the next connection replays it
+                self._pending_send = event
                 await self._send_ws_event(ws_conn, event)
+                self._pending_send = None
+                on_send_progress()
+
+            if self._pending_send is not None:
+                # a previous connection died with an event mid-send
+                await _send_one(self._pending_send)
+            async for event in self._msg_ch:
+                await _send_one(event)
+            # the queue is drained; the finally block below owns the close, so
+            # the handshake is never cancelled mid-flight — cancelling it
+            # aborts the socket and can discard frames the peer has not read
             closing = True
-            await ws_conn.close()
 
         @utils.log_exceptions(logger=logger)
         async def _recv_task() -> None:
@@ -513,12 +553,39 @@ class RealtimeSession(llm.RealtimeSession):
             for task in done:
                 task.result()
         finally:
-            await utils.aio.cancel_and_wait(*tasks)
-            await ws_conn.close()
-            # whether the run ended cleanly, on a drop, or on a retry, whatever
-            # reply was in flight is over: close its streams so consumers of
-            # the generation do not wait forever
-            self._close_current_generation("connection closed")
+            try:
+                if closing:
+                    # the queue drained: close gracefully before tearing the
+                    # tasks down. Cancelling the receive task first would mark
+                    # the socket ABNORMAL_CLOSURE inside aiohttp, and the close
+                    # would then abort the TCP connection, discarding frames
+                    # the peer has not read yet. The receive task returns on
+                    # its own here — close() feeds it a closing message while
+                    # it waits.
+                    # Bounded so a peer that never completes the handshake
+                    # cannot stall task teardown; on timeout the close's
+                    # cancellation closes the socket and the cleanup below
+                    # tears down the tasks.
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(
+                            ws_conn.close(), timeout=self._opts.conn_options.timeout
+                        )
+            finally:
+                # runs even if the graceful close above is cancelled, so the
+                # tasks are always torn down and the socket is always closed
+                await utils.aio.cancel_and_wait(*tasks)
+                # on the failure paths this is the only close; after a graceful
+                # one it is a no-op on the already-closed socket. Bounded for
+                # the same reason as the graceful close: a peer that never
+                # reads must not stall the teardown.
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        ws_conn.close(), timeout=self._opts.conn_options.timeout
+                    )
+                # whether the run ended cleanly, on a drop, or on a retry,
+                # whatever reply was in flight is over: close its streams so
+                # consumers of the generation do not wait forever
+                self._close_current_generation("connection closed")
 
     # -- server events -------------------------------------------------------
 

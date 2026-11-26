@@ -49,6 +49,7 @@ from livekit.agents import (
 from livekit.agents.voice import io
 
 from urun_livekit import RealtimeModel
+from urun_livekit.realtime import RealtimeSession
 
 SPEECH_THRESHOLD_RMS = 100.0
 """Above this an append counts as speech for the fake server's VAD."""
@@ -121,9 +122,14 @@ class FakeVoiceHub:
         self.appended: list[bytes] = []
         self.replies: list[str] = []
         self.ws_closed = False
+        self.conn_closed: dict[int, bool] = {}
+        """Handler finished for connection index — its socket is done."""
         # chaos controls for the failure-handling tests
         self.drop_connections: set[int] = set()
         """Connection indexes (0-based) aborted right after their first append."""
+        self.drop_before_traffic: set[int] = set()
+        """Connection indexes aborted right after the handshake hello, before any
+        client event — a connection that dies without ever carrying traffic."""
         self.garbage_frames = 0
         """Malformed non-JSON text frames sent right after the handshake."""
         self.drop_mid_reply = False
@@ -173,12 +179,28 @@ class FakeVoiceHub:
         turns = deque(self.turns)
         dropped = False
 
-        await ws.send_str(json.dumps({"type": "session.queued"}))
-        await asyncio.sleep(0.01)
-        await ws.send_str(json.dumps({"type": "session.created", "session": {}}))
-        await ws.send_str(json.dumps({"type": "conversation.created", "conversation": {}}))
-        for _ in range(self.garbage_frames):
-            await ws.send_str("{{not-json-at-all")
+        try:
+            await ws.send_str(json.dumps({"type": "session.queued"}))
+            await asyncio.sleep(0.01)
+            await ws.send_str(json.dumps({"type": "session.created", "session": {}}))
+            await ws.send_str(json.dumps({"type": "conversation.created", "conversation": {}}))
+            for _ in range(self.garbage_frames):
+                await ws.send_str("{{not-json-at-all")
+        except (aiohttp.ClientConnectionError, ConnectionError):
+            # a client draining aclose() sends its last queued event and closes
+            # right away, possibly mid-hello; a client gone before the hello
+            # finishes is not a hub failure
+            self.ws_closed = True
+            self.conn_closed[conn_index] = True
+            return ws
+
+        if conn_index in self.drop_before_traffic:
+            # abort before any client event: the receive side reports a closed
+            # socket and the connection never carried a single send
+            request.transport.abort()
+            self.ws_closed = True
+            self.conn_closed[conn_index] = True
+            return ws
 
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
@@ -206,6 +228,7 @@ class FakeVoiceHub:
                     silence_chunks = 0
                     await self._fire_turn(ws, turns.popleft())
         self.ws_closed = True
+        self.conn_closed[conn_index] = True
         return ws
 
     async def _fire_turn(self, ws: web.WebSocketResponse, turn: dict) -> None:
@@ -761,7 +784,10 @@ async def test_malformed_frames_are_dropped_without_logging_payloads(
 
 
 @pytest.mark.asyncio
-async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub) -> None:
+@pytest.mark.parametrize(
+    "error", [aiohttp.ClientConnectionResetError(), ConnectionError("Connection lost")]
+)
+async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub, error: Exception) -> None:
     """A connection reset raised while sending surfaces as a retryable
     APIConnectionError — the same classification the receive side gets —
     instead of a fatal generic exception."""
@@ -771,14 +797,14 @@ async def test_send_side_reset_is_classified_retryable(hub: FakeVoiceHub) -> Non
         """A socket that resets on send."""
 
         async def send_str(self, _data: str) -> None:
-            raise aiohttp.ClientConnectionResetError()
+            raise error
 
     session = model.session()
     try:
         append = {"type": "input_audio_buffer.append", "audio": ""}
         with pytest.raises(APIConnectionError) as exc_info:
             await session._send_ws_event(_ResetOnSend(), append)
-        assert isinstance(exc_info.value.__cause__, aiohttp.ClientConnectionError)
+        assert exc_info.value.__cause__ is error
         assert exc_info.value.retryable
     finally:
         await session.aclose()
@@ -838,3 +864,131 @@ async def test_a_new_response_closes_the_generation_it_replaces(hub: FakeVoiceHu
         await session.aclose()
         await model.aclose()
     assert hub.ws_closed
+
+
+@pytest.mark.asyncio
+async def test_the_retry_budget_spends_when_connections_carry_no_traffic(
+    hub: FakeVoiceHub,
+) -> None:
+    """A connection that dies before any send carries no traffic, so it does
+    not earn a fresh retry budget: repeated connect-and-die cycles exhaust
+    max_retry and surface as an unrecoverable error instead of retrying
+    forever. The budget renews only on a connection that made progress."""
+    hub.drop_before_traffic = {0, 1}
+    model = RealtimeModel(
+        api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    unrecoverable = asyncio.Event()
+    session.on(
+        "error",
+        lambda ev: (errors.append(ev), None if ev.recoverable else unrecoverable.set()),
+    )
+    try:
+        await asyncio.wait_for(unrecoverable.wait(), timeout=10.0)
+    finally:
+        assert len(hub.upgrades) == 2, hub.upgrades
+        assert [error.recoverable for error in errors] == [True, False], errors
+        assert hub.appended == [], "audio reached a connection that carried no traffic"
+        with pytest.raises(APIConnectionError):
+            await session.aclose()
+        await model.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclose_drains_queued_events_across_a_connection_loss(
+    hub: FakeVoiceHub,
+) -> None:
+    """aclose() during a connection loss keeps the retry loop alive until the
+    queued appends are delivered, instead of exiting with the queue unsent and
+    hiding the loss from the aclose() caller."""
+    hub.drop_connections = {0}
+    model = RealtimeModel(
+        api_key="test-urun-key", base_url=hub.v1_url, conn_options=_FAST_RETRY
+    )
+    session = model.session()
+    errors: list[llm.RealtimeModelError] = []
+    got_error = asyncio.Event()
+    session.on("error", lambda ev: (errors.append(ev), got_error.set()))
+    try:
+        # the first append reaches the server, which then aborts the transport
+        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400))
+        await asyncio.wait_for(got_error.wait(), timeout=10.0)
+        assert [error.recoverable for error in errors] == [True], errors
+    finally:
+        # appends queue up while the session is down, and aclose() lands inside
+        # the retry sleep — only a reconnect can still deliver them
+        for _ in range(4):
+            session.push_audio(rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400))
+        await session.aclose()
+        # the graceful close handshake must be complete before the model tears
+        # down; the server replies a moment after aclose() unblocks, so poll
+        for _ in range(200):
+            if hub.conn_closed.get(1):
+                break
+            await asyncio.sleep(0.01)
+        replacement_closed = hub.conn_closed.get(1) is True
+        await model.aclose()
+
+    # the drain reconnected and delivered every queued append
+    assert replacement_closed, hub.conn_closed
+    assert len(hub.upgrades) == 2, hub.upgrades
+    assert len(hub.appended) == 5, len(hub.appended)
+    assert hub.ws_closed
+
+
+@pytest.mark.asyncio
+async def test_an_event_pulled_for_send_is_replayed_on_the_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An event the send task pulled off the channel right before the socket
+    reset is replayed on the reconnect: the channel no longer holds it and the
+    dead socket never took it, so without parking it the event vanishes."""
+    attempts: list = []
+    sent: list[dict] = []
+
+    class _DyingFirstSocket:
+        """The first connection resets on send; later ones record their sends."""
+
+        async def send_str(self, data: str) -> None:
+            if len(attempts) == 1:
+                raise ConnectionError("reset")
+            sent.append(json.loads(data))
+
+        async def receive(self):
+            await asyncio.get_running_loop().create_future()  # never resolves
+
+        async def close(self) -> None:
+            pass
+
+    async def _fake_create_ws_conn(self) -> _DyingFirstSocket:
+        socket = _DyingFirstSocket()
+        attempts.append(socket)
+        return socket
+
+    monkeypatch.setattr(RealtimeSession, "_create_ws_conn", _fake_create_ws_conn)
+
+    model = RealtimeModel(api_key="test-urun-key", conn_options=_FAST_RETRY)
+    session = model.session()
+    try:
+        for _ in range(100):
+            if attempts:
+                break
+            await asyncio.sleep(0.01)
+        assert attempts, "the session never connected"
+
+        # the append is pulled off the channel, the send resets, and the
+        # reconnect must replay it rather than lose it
+        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400))
+        for _ in range(500):
+            if len(sent) >= 1:
+                break
+            await asyncio.sleep(0.01)
+
+        assert len(sent) == 1, sent
+        assert sent[0]["type"] == "input_audio_buffer.append", sent
+        assert len(attempts) == 2, "the failed send never triggered a reconnect"
+    finally:
+        await session.aclose()
+        await model.aclose()
