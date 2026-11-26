@@ -59,9 +59,11 @@ export URUN_API_KEY=your-urun-key
 python agent.py dev
 ```
 
-With the LiveKit CLI, `lk agent dev examples/native-room/agent.py` from
-the repository root runs the same worker and adds automatic reload on
-file changes.
+With the LiveKit CLI, `lk agent dev --deployment production
+examples/native-room/agent.py` from the repository root runs the same
+worker and adds automatic reload on file changes. Without
+`--deployment`, `lk agent dev` registers the worker under a random
+`dev-` deployment, which the dispatch commands below do not target.
 
 `dev` mode runs the worker with colored, detailed logging. In 1.8.13
 the Python CLI prints two deprecation notes for this command — they are
@@ -108,9 +110,9 @@ python agent.py console
 
 Pass `--list-devices` to list input and output devices, and
 `--input-device <id>` to pick a microphone other than the system
-default. `--text` starts a text-only console that needs no audio
-device at all. `lk agent console` is the newer way to run the same
-mode.
+default. `lk agent console` is the newer way to run the same mode.
+This example needs audio input: the uRun voice wire carries no text
+input, so typed text is never sent to the endpoint.
 
 **Dispatching explicitly** — automatic dispatch suits a 1:1 example;
 named agents are dispatched only when something asks for them. Change
