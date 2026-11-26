@@ -1,0 +1,693 @@
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""uRun RealtimeModel for LiveKit Agents.
+
+Implements uRun's deployed realtime voice wire on LiveKit's public
+``llm.RealtimeModel`` / ``llm.RealtimeSession`` interfaces, ready for
+``AgentSession(llm=RealtimeModel())`` — one WebSocket session carries the
+whole turn: the client appends audio continuously, the server detects
+speech, commits the turn and streams the spoken reply back.
+
+The deployed wire (receipt ``voice-agent-rt.JKUzSB``):
+
+- ``wss://<base>/v1/realtime?model=voice-agent``, bearer auth at upgrade
+  time — the session's model is bound on the connect URL, so the adapter
+  sends no ``session.update`` (the transcription contract refuses one that
+  names a model, and this session needs no configuration at all);
+- continuous ``input_audio_buffer.append`` of 24 kHz mono PCM16, silence
+  included — the server runs its own VAD and never asks the client to
+  commit or clear;
+- server-driven turns: ``input_audio_buffer.committed`` and
+  ``input_audio_buffer.speech_stopped`` arrive around the reply, whose
+  events follow the OpenAI Realtime API naming the receipt shows —
+  ``response.created`` … ``response.output_audio.delta``,
+  ``response.output_audio_transcript.done``, ``response.done``.
+
+What the wire supports, and what it does not — the capabilities below are
+the honest list, not a best case:
+
+- **Server turn detection** (``turn_detection=True``): the server commits
+  turns and starts replies on its own.
+- **Direct audio output** (``audio_output=True``): reply audio streams
+  back as ``response.output_audio.delta`` — no TTS leg.
+- **No user transcription** (``user_transcription=False``): the deployed
+  wire emits no input-transcription events, so the user's words never
+  reach the session's chat history.
+- **No interruption**: the receipt never shows
+  ``input_audio_buffer.speech_started``, so the adapter has no signal to
+  barge-in with. ``interrupt()`` is a logged no-op and
+  ``message_truncation=False`` — a spoken reply always plays out.
+- **No function calling**: the wire shows no function-call events;
+  ``auto_tool_reply_generation=False`` and ``manual_function_calls=False``.
+- **No mid-session context sync**: the server owns the conversation and
+  binds its behavior at connect time; ``update_instructions``,
+  ``update_chat_ctx`` and ``update_tools`` store locally and send nothing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import time
+from dataclasses import dataclass, replace
+from urllib.parse import quote_plus, urlparse, urlunparse
+
+import aiohttp
+from livekit import rtc
+from livekit.agents import (
+    DEFAULT_API_CONNECT_OPTIONS,
+    APIConnectionError,
+    APIConnectOptions,
+    APIError,
+    APIStatusError,
+    llm,
+    utils,
+)
+from livekit.agents.llm.realtime import (
+    GenerationCreatedEvent,
+    InputSpeechStartedEvent,
+    InputSpeechStoppedEvent,
+    MessageGeneration,
+    RealtimeCapabilities,
+    RealtimeModelError,
+)
+from livekit.agents.metrics import RealtimeModelMetrics
+from livekit.agents.types import NOT_GIVEN, NotGivenOr
+from livekit.agents.utils.aio import Chan, ChanClosed
+
+__all__ = ["RealtimeModel", "RealtimeSession"]
+
+logger = logging.getLogger("urun_livekit")
+
+SAMPLE_RATE = 24000
+"""The uRun realtime voice session's audio format: 24 kHz mono PCM16."""
+
+NUM_CHANNELS = 1
+
+DEFAULT_MODEL = "voice-agent"
+"""Default realtime model id, bound to the session at WebSocket upgrade time."""
+
+DEFAULT_BASE_URL = "https://inference.urun.sh/v1"
+"""Default HTTP API root; the WebSocket URL is derived from it."""
+
+_GENERATE_REPLY_TIMEOUT = 10.0
+"""Seconds a generate_reply future waits for the server's response.created."""
+
+
+def _realtime_url(base_url: str, model: str) -> str:
+    """Derive the realtime voice WebSocket URL from an HTTP ``/v1`` root.
+
+    ``https://host/v1`` dials ``wss://host/v1/realtime``, ``http`` dials
+    ``ws``, and the model rides the URL fully URL-encoded — the session
+    is bound to it at upgrade time.
+    """
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"base_url must be an http(s) /v1 API root, got {base_url!r}")
+    if not parsed.netloc:
+        raise ValueError(f"base_url must be an absolute URL, got {base_url!r}")
+    scheme = "wss" if parsed.scheme == "https" else "ws"
+    path = parsed.path.rstrip("/") + "/realtime"
+    query = f"model={quote_plus(model)}"
+    return urlunparse((scheme, parsed.netloc, path, "", query, ""))
+
+
+@dataclass
+class _RealtimeOptions:
+    model: str
+    api_key: str
+    base_url: str
+    conn_options: APIConnectOptions
+
+
+@dataclass
+class _MessageGeneration:
+    message_id: str
+    text_ch: Chan[str]
+    audio_ch: Chan[rtc.AudioFrame]
+    modalities: asyncio.Future[list[str]]
+
+
+@dataclass
+class _ResponseGeneration:
+    message_ch: Chan[MessageGeneration]
+    function_ch: Chan[llm.FunctionCall]
+    messages: dict[str, _MessageGeneration]
+    _created_timestamp: float
+    _first_token_timestamp: float | None = None
+
+    def _close(self) -> None:
+        for generation in self.messages.values():
+            generation.text_ch.close()
+            generation.audio_ch.close()
+            if not generation.modalities.done():
+                generation.modalities.set_result(["audio", "text"])
+        self.function_ch.close()
+        self.message_ch.close()
+
+
+class RealtimeModel(llm.RealtimeModel):
+    """uRun realtime voice model, ready to pass to ``AgentSession(llm=...)``.
+
+    Args:
+        model: The uRun voice model id, bound to the session at WebSocket
+            upgrade time.
+        api_key: A uRun organization API key. Falls back to the
+            ``URUN_API_KEY`` environment variable at construction;
+            constructing without any key raises ``ValueError``.
+        base_url: The HTTP API root ending in ``/v1`` — the adapter derives
+            the WebSocket scheme, path and encoded model from it.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = DEFAULT_MODEL,
+        api_key: str | None = None,
+        base_url: str = DEFAULT_BASE_URL,
+        conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+    ) -> None:
+        super().__init__(
+            capabilities=RealtimeCapabilities(
+                message_truncation=False,
+                turn_detection=True,
+                user_transcription=False,
+                auto_tool_reply_generation=False,
+                audio_output=True,
+                manual_function_calls=False,
+            )
+        )
+        api_key = api_key or os.environ.get("URUN_API_KEY")
+        if not api_key:
+            raise ValueError(
+                "api_key must be set explicitly or through the URUN_API_KEY environment variable"
+            )
+        self._opts = _RealtimeOptions(
+            model=model, api_key=api_key, base_url=base_url, conn_options=conn_options
+        )
+        self._http_session: aiohttp.ClientSession | None = None
+
+    @property
+    def model(self) -> str:
+        return self._opts.model
+
+    @property
+    def provider(self) -> str:
+        return "urun"
+
+    def session(self, *, turn_detection_disabled: bool = False) -> RealtimeSession:
+        # the wire has no way to turn its server-side VAD off
+        return RealtimeSession(self)
+
+    async def aclose(self) -> None:
+        if self._http_session is not None:
+            await self._http_session.close()
+            self._http_session = None
+
+    def _ensure_http_session(self) -> aiohttp.ClientSession:
+        if self._http_session is None:
+            self._http_session = aiohttp.ClientSession()
+        return self._http_session
+
+
+class RealtimeSession(llm.RealtimeSession):
+    """One WebSocket session on uRun's realtime voice wire.
+
+    Events emitted for the ``AgentSession``: ``generation_created`` for
+    every server reply, ``input_speech_started`` / ``input_speech_stopped``
+    when the server reports them (the deployed wire sends only the stop),
+    ``metrics_collected`` per reply, and ``error`` when the wire fails.
+    """
+
+    def __init__(
+        self, realtime_model: RealtimeModel, *, turn_detection_disabled: bool = False
+    ) -> None:
+        super().__init__(realtime_model)
+        self._realtime_model: RealtimeModel = realtime_model
+        self._opts = replace(realtime_model._opts)
+        # the server owns the conversation; the local chat context only
+        # remembers what the session synced into us
+        self._chat_ctx = llm.ChatContext()
+        self._tools = llm.ToolContext.empty()
+        self._tool_choice: llm.ToolChoice | None = None
+        self._instructions: str | None = None
+
+        self._msg_ch: Chan[dict] = Chan()
+        self._input_resampler: rtc.AudioResampler | None = None
+        # 100 ms appends, silence included — the server's VAD owns the turn
+        self._bstream = utils.audio.AudioByteStream(
+            SAMPLE_RATE, NUM_CHANNELS, samples_per_channel=SAMPLE_RATE // 10
+        )
+
+        self._closing = False
+        self._current_generation: _ResponseGeneration | None = None
+        self._generate_reply_futures: dict[str, asyncio.Future[GenerationCreatedEvent]] = {}
+
+        self._main_atask = asyncio.create_task(
+            self._main_task(), name="urun_realtime_session_main_task"
+        )
+
+    # -- properties ---------------------------------------------------------
+
+    @property
+    def chat_ctx(self) -> llm.ChatContext:
+        return self._chat_ctx
+
+    @property
+    def tools(self) -> llm.ToolContext:
+        return self._tools
+
+    # -- context sync (stored locally; the server binds its own) ------------
+
+    async def update_instructions(self, instructions: str) -> None:
+        self._instructions = instructions
+
+    async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
+        self._chat_ctx = chat_ctx.copy()
+
+    async def update_tools(self, tools: list[llm.Tool]) -> None:
+        self._tools = llm.ToolContext(tools)
+
+    def update_options(self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN) -> None:
+        if utils.is_given(tool_choice):
+            self._tool_choice = tool_choice
+
+    # -- audio in -----------------------------------------------------------
+
+    def push_audio(self, frame: rtc.AudioFrame) -> None:
+        for resampled in self._resample_audio(frame):
+            for nf in self._bstream.write(resampled.data.tobytes()):
+                self.send_event(
+                    {
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(nf.data).decode("utf-8"),
+                    }
+                )
+
+    def _resample_audio(self, frame: rtc.AudioFrame) -> list[rtc.AudioFrame]:
+        if self._input_resampler:
+            if frame.sample_rate != self._input_resampler._input_rate:
+                self._input_resampler = None
+
+        if self._input_resampler is None and (
+            frame.sample_rate != SAMPLE_RATE or frame.num_channels != NUM_CHANNELS
+        ):
+            self._input_resampler = rtc.AudioResampler(
+                input_rate=frame.sample_rate,
+                output_rate=SAMPLE_RATE,
+                num_channels=NUM_CHANNELS,
+            )
+
+        if self._input_resampler:
+            return list(self._input_resampler.push(frame))
+        return [frame]
+
+    def push_video(self, frame: rtc.VideoFrame) -> None:
+        logger.debug("push_video is ignored: the uRun voice wire carries audio only")
+
+    def commit_audio(self) -> None:
+        # server VAD commits the turn; the client never does
+        logger.debug("commit_audio is a no-op: the uRun voice wire is server-VAD")
+
+    def clear_audio(self) -> None:
+        self._bstream.clear()
+
+    # -- generation control --------------------------------------------------
+
+    def generate_reply(
+        self,
+        *,
+        instructions: NotGivenOr[str] = NOT_GIVEN,
+        tool_choice: NotGivenOr[llm.ToolChoice] = NOT_GIVEN,
+        tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
+    ) -> asyncio.Future[GenerationCreatedEvent]:
+        event_id = utils.shortuuid("response_create_")
+        fut: asyncio.Future[GenerationCreatedEvent] = asyncio.Future()
+        self._generate_reply_futures[event_id] = fut
+        self.send_event({"type": "response.create", "event_id": event_id})
+
+        def _on_timeout() -> None:
+            if self._generate_reply_futures.pop(event_id, None) is fut and not fut.done():
+                fut.set_exception(llm.RealtimeError("generate_reply timed out."))
+
+        handle = asyncio.get_event_loop().call_later(_GENERATE_REPLY_TIMEOUT, _on_timeout)
+
+        def _on_done(_: asyncio.Future) -> None:
+            handle.cancel()
+            self._generate_reply_futures.pop(event_id, None)
+
+        fut.add_done_callback(_on_done)
+        return fut
+
+    def interrupt(self) -> None:
+        # the wire carries no speech_started signal and no response.cancel
+        # was observed; a spoken reply cannot be barged in on
+        logger.debug("interrupt is a no-op: the uRun voice wire does not support interruption")
+
+    def truncate(
+        self,
+        *,
+        message_id: str,
+        modalities: list[str],
+        audio_end_ms: int,
+        audio_transcript: NotGivenOr[str] = NOT_GIVEN,
+    ) -> None:
+        logger.debug("truncate is a no-op: the uRun voice wire does not support truncation")
+
+    # -- lifecycle -----------------------------------------------------------
+
+    def send_event(self, event: dict) -> None:
+        with contextlib.suppress(ChanClosed):
+            self._msg_ch.send_nowait(event)
+
+    async def aclose(self) -> None:
+        self._closing = True
+        self._close_current_generation("session closed")
+        self._msg_ch.close()
+        await self._main_atask
+
+    def _close_current_generation(self, reason: str | None = None) -> None:
+        if self._current_generation is None:
+            return
+        self._current_generation._close()
+        self._current_generation = None
+        if reason:
+            logger.warning(f"in-progress generation discarded due to {reason}")
+
+    # -- connection ----------------------------------------------------------
+
+    @utils.log_exceptions(logger=logger)
+    async def _main_task(self) -> None:
+        num_retries = 0
+        max_retries = self._opts.conn_options.max_retry
+        while not self._msg_ch.closed:
+            try:
+                ws_conn = await self._create_ws_conn()
+                num_retries = 0
+                await self._run_ws(ws_conn)
+            except APIError as e:
+                if max_retries == 0 or not e.retryable:
+                    self._emit_error(e, recoverable=False)
+                    raise
+                elif num_retries == max_retries:
+                    self._emit_error(e, recoverable=False)
+                    raise APIConnectionError(
+                        "uRun realtime voice connection failed after "
+                        f"{num_retries} attempts"
+                    ) from e
+                else:
+                    self._emit_error(e, recoverable=True)
+                    retry_interval = self._opts.conn_options._interval_for_retry(num_retries)
+                    logger.warning(
+                        "uRun realtime voice connection failed, retrying in "
+                        f"{retry_interval}s",
+                        exc_info=e,
+                        extra={"attempt": num_retries, "max_retries": max_retries},
+                    )
+                    await asyncio.sleep(retry_interval)
+                num_retries += 1
+            except Exception as e:
+                self._emit_error(e, recoverable=False)
+                raise
+        # the send channel is closed (aclose): drain cleanly
+        self._close_current_generation("session closed")
+        for fut in self._generate_reply_futures.values():
+            if not fut.done():
+                fut.set_exception(llm.RealtimeError("realtime session closed"))
+        self._generate_reply_futures.clear()
+
+    async def _create_ws_conn(self) -> aiohttp.ClientWebSocketResponse:
+        url = _realtime_url(self._opts.base_url, self._opts.model)
+        headers = {
+            "User-Agent": "LiveKit Agents",
+            "Authorization": f"Bearer {self._opts.api_key}",
+        }
+        t0 = time.perf_counter()
+        try:
+            ws = await asyncio.wait_for(
+                self._realtime_model._ensure_http_session().ws_connect(
+                    url=url, headers=headers
+                ),
+                self._opts.conn_options.timeout,
+            )
+        except aiohttp.WSServerHandshakeError as e:
+            raise APIStatusError(
+                f"uRun realtime voice upgrade refused (model {self._opts.model!r})",
+                status_code=e.status,
+                body=e.message,
+            ) from e
+        except aiohttp.ClientError as e:
+            raise APIConnectionError("uRun realtime voice client connection error") from e
+        except TimeoutError as e:
+            raise APIConnectionError("uRun realtime voice connection timed out") from e
+        self._report_connection_acquired(time.perf_counter() - t0)
+        return ws
+
+    async def _run_ws(self, ws_conn: aiohttp.ClientWebSocketResponse) -> None:
+        closing = False
+
+        @utils.log_exceptions(logger=logger)
+        async def _send_task() -> None:
+            nonlocal closing
+            async for event in self._msg_ch:
+                await ws_conn.send_str(json.dumps(event))
+            closing = True
+            await ws_conn.close()
+
+        @utils.log_exceptions(logger=logger)
+        async def _recv_task() -> None:
+            while True:
+                msg = await ws_conn.receive()
+                if msg.type in (
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                ):
+                    if closing:  # closing is expected, see _send_task
+                        return
+                    raise APIConnectionError(
+                        "uRun realtime voice connection closed unexpectedly"
+                    )
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                if self._closing:
+                    # draining after aclose; the generation is already discarded
+                    continue
+                event = json.loads(msg.data)
+                try:
+                    self._handle_event(event)
+                except Exception:
+                    logger.exception("failed to handle event", extra={"event": event})
+
+        tasks = [
+            asyncio.create_task(_send_task(), name="urun_realtime_send_task"),
+            asyncio.create_task(_recv_task(), name="urun_realtime_recv_task"),
+        ]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            await utils.aio.cancel_and_wait(*tasks)
+            await ws_conn.close()
+
+    # -- server events -------------------------------------------------------
+
+    def _handle_event(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "session.queued" or kind == "session.created" or kind == "conversation.created":
+            logger.debug(f"uRun realtime voice session event: {kind}")
+        elif kind == "input_audio_buffer.speech_started":
+            # not seen on the deployed wire; honored when a server sends it
+            self.emit("input_speech_started", InputSpeechStartedEvent())
+        elif kind == "input_audio_buffer.speech_stopped":
+            self.emit(
+                "input_speech_stopped",
+                InputSpeechStoppedEvent(user_transcription_enabled=False),
+            )
+        elif kind == "input_audio_buffer.committed":
+            logger.debug("the server committed the turn")
+        elif kind == "response.created":
+            self._handle_response_created(event)
+        elif kind == "response.in_progress":
+            pass
+        elif kind == "response.output_item.added":
+            self._handle_output_item_added(event)
+        elif kind == "response.content_part.added":
+            self._handle_content_part_added(event)
+        elif kind == "response.output_audio.delta":
+            self._handle_audio_delta(event)
+        elif kind == "response.output_audio_transcript.done":
+            self._handle_transcript_done(event)
+        elif kind == "response.output_audio.done":
+            pass
+        elif kind == "response.content_part.done" or kind == "conversation.item.added":
+            pass  # the server owns its conversation; the reply streams below
+        elif kind == "response.output_item.done" or kind == "conversation.item.done":
+            self._handle_item_done(event)
+        elif kind == "response.done":
+            self._handle_response_done(event)
+        elif kind == "error":
+            self._handle_error(event)
+        else:
+            logger.debug(f"unhandled uRun realtime voice event: {kind}")
+
+    def _handle_response_created(self, event: dict) -> None:
+        response = event.get("response") or {}
+        generation = _ResponseGeneration(
+            message_ch=Chan(),
+            function_ch=Chan(),
+            messages={},
+            _created_timestamp=time.time(),
+        )
+        generation_ev = GenerationCreatedEvent(
+            message_stream=generation.message_ch,
+            function_stream=generation.function_ch,
+            user_initiated=False,
+            response_id=response.get("id"),
+        )
+        for fut in list(self._generate_reply_futures.values()):
+            if not fut.done():
+                generation_ev.user_initiated = True
+                fut.set_result(generation_ev)
+        self._current_generation = generation
+        self.emit("generation_created", generation_ev)
+
+    def _handle_output_item_added(self, event: dict) -> None:
+        if self._current_generation is None:
+            return
+        item = event.get("item") or {}
+        item_id = item.get("id")
+        if item.get("type") != "message" or not item_id:
+            return
+        item_generation = _MessageGeneration(
+            message_id=item_id,
+            text_ch=Chan(),
+            audio_ch=Chan(),
+            modalities=asyncio.get_running_loop().create_future(),
+        )
+        self._current_generation.message_ch.send_nowait(
+            MessageGeneration(
+                message_id=item_id,
+                text_stream=item_generation.text_ch,
+                audio_stream=item_generation.audio_ch,
+                modalities=item_generation.modalities,
+            )
+        )
+        self._current_generation.messages[item_id] = item_generation
+
+    def _handle_content_part_added(self, event: dict) -> None:
+        if self._current_generation is None:
+            return
+        item_generation = self._current_generation.messages.get(event.get("item_id"))
+        if item_generation is None:
+            return
+        part_type = (event.get("part") or {}).get("type")
+        if not item_generation.modalities.done():
+            item_generation.modalities.set_result(
+                ["text"] if part_type == "text" else ["audio", "text"]
+            )
+        if part_type == "text":
+            logger.warning("text response received from the uRun voice wire in audio modality")
+
+    def _handle_audio_delta(self, event: dict) -> None:
+        if self._current_generation is None:
+            return
+        item_generation = self._current_generation.messages.get(event.get("item_id"))
+        if item_generation is None:
+            return
+        if self._current_generation._first_token_timestamp is None:
+            self._current_generation._first_token_timestamp = time.time()
+        data = base64.b64decode(event.get("delta") or "")
+        with contextlib.suppress(ChanClosed):
+            item_generation.audio_ch.send_nowait(
+                rtc.AudioFrame(
+                    data=data,
+                    sample_rate=SAMPLE_RATE,
+                    num_channels=NUM_CHANNELS,
+                    samples_per_channel=len(data) // 2,
+                )
+            )
+
+    def _handle_transcript_done(self, event: dict) -> None:
+        if self._current_generation is None:
+            return
+        item_generation = self._current_generation.messages.get(event.get("item_id"))
+        if item_generation is None:
+            return
+        transcript = event.get("transcript") or ""
+        with contextlib.suppress(ChanClosed):
+            item_generation.text_ch.send_nowait(transcript)
+
+    def _handle_item_done(self, event: dict) -> None:
+        if self._current_generation is None:
+            return
+        item = event.get("item") or {}
+        item_generation = self._current_generation.messages.get(item.get("id"))
+        if item_generation is None:
+            return
+        item_generation.text_ch.close()
+        item_generation.audio_ch.close()
+        if not item_generation.modalities.done():
+            item_generation.modalities.set_result(["audio", "text"])
+
+    def _handle_response_done(self, event: dict) -> None:
+        if self._current_generation is None:
+            return
+        response = event.get("response") or {}
+        generation = self._current_generation
+        created_timestamp = generation._created_timestamp
+        first_token_timestamp = generation._first_token_timestamp
+        for item_generation in generation.messages.values():
+            if not item_generation.modalities.done():
+                item_generation.modalities.set_result(["audio", "text"])
+        generation._close()
+        self._current_generation = None
+
+        usage = response.get("usage") or {}
+        duration = time.time() - created_timestamp
+        ttft = (
+            first_token_timestamp - created_timestamp if first_token_timestamp else -1
+        )
+        self.emit(
+            "metrics_collected",
+            RealtimeModelMetrics(
+                request_id=response.get("id") or "",
+                timestamp=created_timestamp,
+                ttft=ttft,
+                duration=duration,
+                cancelled=response.get("status") == "cancelled",
+                label=self._realtime_model.label,
+                input_tokens=usage.get("input_tokens", 0),
+                output_tokens=usage.get("output_tokens", 0),
+                total_tokens=usage.get("total_tokens", 0),
+                tokens_per_second=usage.get("output_tokens", 0) / duration if duration > 0 else 0,
+                input_token_details=RealtimeModelMetrics.InputTokenDetails(),
+                output_token_details=RealtimeModelMetrics.OutputTokenDetails(
+                    text_tokens=usage.get("output_token_details", {}).get("text_tokens", 0),
+                    audio_tokens=usage.get("output_token_details", {}).get("audio_tokens", 0),
+                ),
+            ),
+        )
+
+    def _handle_error(self, event: dict) -> None:
+        code = event.get("code")
+        message = event.get("message") or "unknown uRun realtime voice error"
+        self._emit_error(llm.RealtimeError(message, code=code), recoverable=True)
+
+    def _emit_error(self, error: Exception, recoverable: bool) -> None:
+        self.emit(
+            "error",
+            RealtimeModelError(
+                timestamp=time.time(),
+                label=self._realtime_model.label,
+                error=error,
+                recoverable=recoverable,
+            ),
+        )
