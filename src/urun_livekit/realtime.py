@@ -553,28 +553,34 @@ class RealtimeSession(llm.RealtimeSession):
             for task in done:
                 task.result()
         finally:
-            if closing:
-                # the queue drained: close gracefully before tearing the tasks
-                # down. Cancelling the receive task first would mark the socket
-                # ABNORMAL_CLOSURE inside aiohttp, and the close would then
-                # abort the TCP connection, discarding frames the peer has not
-                # read yet. The receive task returns on its own here — close()
-                # feeds it a closing message while it waits.
-                # Bounded so a peer that never completes the handshake cannot
-                # stall task teardown; on timeout the close's cancellation
-                # closes the socket and the block below tears down the tasks.
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(
-                        ws_conn.close(), timeout=self._opts.conn_options.timeout
-                    )
-            await utils.aio.cancel_and_wait(*tasks)
-            # on the failure paths this is the only close; after a graceful one
-            # it is a no-op on the already-closed socket
-            await ws_conn.close()
-            # whether the run ended cleanly, on a drop, or on a retry, whatever
-            # reply was in flight is over: close its streams so consumers of
-            # the generation do not wait forever
-            self._close_current_generation("connection closed")
+            try:
+                if closing:
+                    # the queue drained: close gracefully before tearing the
+                    # tasks down. Cancelling the receive task first would mark
+                    # the socket ABNORMAL_CLOSURE inside aiohttp, and the close
+                    # would then abort the TCP connection, discarding frames
+                    # the peer has not read yet. The receive task returns on
+                    # its own here — close() feeds it a closing message while
+                    # it waits.
+                    # Bounded so a peer that never completes the handshake
+                    # cannot stall task teardown; on timeout the close's
+                    # cancellation closes the socket and the cleanup below
+                    # tears down the tasks.
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(
+                            ws_conn.close(), timeout=self._opts.conn_options.timeout
+                        )
+            finally:
+                # runs even if the graceful close above is cancelled, so the
+                # tasks are always torn down and the socket is always closed
+                await utils.aio.cancel_and_wait(*tasks)
+                # on the failure paths this is the only close; after a graceful
+                # one it is a no-op on the already-closed socket
+                await ws_conn.close()
+                # whether the run ended cleanly, on a drop, or on a retry,
+                # whatever reply was in flight is over: close its streams so
+                # consumers of the generation do not wait forever
+                self._close_current_generation("connection closed")
 
     # -- server events -------------------------------------------------------
 
