@@ -19,3 +19,5 @@ Set `URUN_API_KEY` on the worker. The participant chooses their microphone in th
 **Spike limitations:** the adapter does not implement barge-in, function calling, user transcription, or synchronization of agent instructions and chat history to the server. Only assistant transcripts are surfaced. Do not rely on `Agent.instructions` to configure model behavior. The offline tests exercise a real `AgentSession` against a simulated endpoint; production qualification of this native adapter is still pending.
 
 To run the offline suite: `uv pip install -e '.[dev]'` then `python -m pytest tests`.
+
+For a runnable end-to-end example — worker, local LiveKit server, room and microphone — see [examples/native-room](examples/native-room).
