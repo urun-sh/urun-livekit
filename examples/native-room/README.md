@@ -114,9 +114,10 @@ lk token create \
   --join --room demo --identity you --valid-for 24h
 ```
 
-On the machine running the local server, open [LiveKit Meet → Custom](https://meet.livekit.io/custom).
-Enter `ws://localhost:7880` as the server URL and paste the token printed
-by `lk token create` as the participant token. Allow microphone access. Your
+On the machine running the local server, open [LiveKit Meet](https://meet.livekit.io),
+choose the **Custom** tab, enter `ws://localhost:7880` as the server URL,
+and paste the token printed by `lk token create` as the participant token.
+Allow microphone access. Your
 browser picks the input device — choose your microphone in the
 browser's or the page's device controls. The agent joins the room,
 listens continuously, and replies by voice: speak, then pause, and the
