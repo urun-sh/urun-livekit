@@ -24,11 +24,6 @@ uv pip install --python .venv/bin/python 'urun-livekit[examples]'
 source .venv/bin/activate
 ```
 
-Then run the example with `python -m urun_livekit.examples.native_room`
-wherever the steps below use `python agent.py`. The package module is the
-same example, staged from the repository's `examples/` tree at wheel-build
-time, so an installed package always matches its release.
-
 To work from a checkout of this repository instead, install it editable:
 
 ```sh
@@ -65,21 +60,25 @@ The activation applies to the steps below.
 
 ## 3. Run the worker
 
-From `examples/native-room`:
+You don't need a LiveKit Cloud account. For a local server started with
+`--dev`, use `devkey` and `secret` exactly as written below. Your uRun API
+key is the only personal credential: export it as `URUN_API_KEY` in the
+worker's shell. Never paste it into the room client.
+
+From the environment where you installed the wheel, run:
 
 ```sh
 export LIVEKIT_URL=ws://localhost:7880
 export LIVEKIT_API_KEY=devkey
 export LIVEKIT_API_SECRET=secret
-export URUN_API_KEY=your-urun-key
-
-python agent.py dev
+python -m urun_livekit.examples.native_room dev
 ```
 
-From an installed package instead of a checkout, run the same worker with:
+From a source checkout, use the same environment variables and run this
+from the repository root instead:
 
 ```sh
-python -m urun_livekit.examples.native_room dev
+python examples/native-room/agent.py dev
 ```
 
 With the LiveKit CLI, `lk agent dev --deployment production
@@ -115,8 +114,10 @@ lk token create \
   --join --room demo --identity you --valid-for 24h
 ```
 
-Open [meet.livekit.io](https://meet.livekit.io), choose the **Custom**
-tab, paste the server URL and token, and allow microphone access. Your
+On the machine running the local server, open [LiveKit Meet](https://meet.livekit.io),
+choose the **Custom** tab, enter `ws://localhost:7880` as the server URL,
+and paste the token printed by `lk token create` as the participant token.
+Allow microphone access. Your
 browser picks the input device — choose your microphone in the
 browser's or the page's device controls. The agent joins the room,
 listens continuously, and replies by voice: speak, then pause, and the
@@ -124,15 +125,13 @@ server commits the turn and sends the reply.
 
 **Terminal, without a browser** — `console` mode runs the agent
 against your local microphone and speakers directly, with no LiveKit
-server at all. It needs an extra dependency for audio capture:
+server at all. With the `examples` extra installed, run:
 
 ```sh
-uv pip install sounddevice
-python agent.py console
+python -m urun_livekit.examples.native_room console
 ```
 
-From an installed package (installed with the `examples` extra), this is
-`python -m urun_livekit.examples.native_room console`.
+From a checkout, run `python examples/native-room/agent.py console` instead.
 
 Pass `--list-devices` to list input and output devices, and
 `--input-device <id>` to pick a microphone other than the system
