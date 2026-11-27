@@ -34,14 +34,30 @@ Documentation = "https://docs.urun.sh"
 Repository = "https://github.com/urun-sh/urun-livekit"
 
 [project.optional-dependencies]
+# Everything the shipped native-room example needs beyond the base install;
+# only its console mode (local microphone and speakers) uses sounddevice.
+examples = [
+    "sounddevice>=0.5",
+]
 dev = [
+    "hatchling>=1.26",
     "pytest<9",
     "pytest-asyncio==1.5",
     "ruff>=0.8",
 ]
 
+# hatch_build.py stages examples/ into src/urun_livekit/examples before every
+# build, so the wheel ships the examples runnable as
+# `python -m urun_livekit.examples.native_room`. No drift: the staged copies
+# are regenerated from the source tree on each build and are gitignored.
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/urun_livekit"]
+# The staged examples are gitignored, and hatchling honors .gitignore when
+# selecting wheel files; this forces them back in.
+artifacts = ["src/urun_livekit/examples"]
 
 # Hatchling excludes `.venv` from the sdist by default but not siblings
 # like `.venv-3.12`; a virtual environment in the source tree fails the
@@ -57,6 +73,9 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
+# src/urun_livekit/examples is a build-time staging copy of examples/, not
+# hand-written package code.
+extend-exclude = ["src/urun_livekit/examples"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP"]

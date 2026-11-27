@@ -14,16 +14,33 @@ LiveKit Agents used here: 1.8.13 (`AgentServer`, `AgentSession`,
 
 ## 1. Install the package
 
-From the repository root:
+The example ships inside the `urun-livekit` wheel, so you can run it from an
+installed package without a checkout. Install the package with its example
+extra:
 
 ```sh
 uv venv .venv --python 3.12
-uv pip install --python .venv/bin/python -e .
+uv pip install --python .venv/bin/python 'urun-livekit[examples]'
 source .venv/bin/activate
 ```
 
-This installs `urun_livekit` and the pinned `livekit-agents==1.8.13`
-into the checkout's `.venv`, and activates it for the steps below.
+Then run the example with `python -m urun_livekit.examples.native_room`
+wherever the steps below use `python agent.py`. The package module is the
+same example, staged from the repository's `examples/` tree at wheel-build
+time, so an installed package always matches its release.
+
+To work from a checkout of this repository instead, install it editable:
+
+```sh
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -e '.[examples]'
+source .venv/bin/activate
+```
+
+Both installs give you `urun_livekit` and the pinned
+`livekit-agents==1.8.13`; the `examples` extra adds `sounddevice`, which only
+the console mode in step 4 needs. Room mode runs with the base install alone.
+The activation applies to the steps below.
 
 ## 2. Get the pieces you need
 
@@ -57,6 +74,12 @@ export LIVEKIT_API_SECRET=secret
 export URUN_API_KEY=your-urun-key
 
 python agent.py dev
+```
+
+From an installed package instead of a checkout, run the same worker with:
+
+```sh
+python -m urun_livekit.examples.native_room dev
 ```
 
 With the LiveKit CLI, `lk agent dev --deployment production
@@ -107,6 +130,9 @@ server at all. It needs an extra dependency for audio capture:
 uv pip install sounddevice
 python agent.py console
 ```
+
+From an installed package (installed with the `examples` extra), this is
+`python -m urun_livekit.examples.native_room console`.
 
 Pass `--list-devices` to list input and output devices, and
 `--input-device <id>` to pick a microphone other than the system

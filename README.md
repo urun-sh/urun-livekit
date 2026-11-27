@@ -20,4 +20,4 @@ Set `URUN_API_KEY` on the worker. The participant chooses their microphone in th
 
 To run the offline suite: `uv pip install -e '.[dev]'` then `python -m pytest tests`.
 
-For a runnable end-to-end example — worker, local LiveKit server, room and microphone — see [examples/native-room](examples/native-room).
+For a runnable end-to-end example — worker, local LiveKit server, room and microphone — see [examples/native-room](examples/native-room). The example is included in the installed package: after `pip install "urun-livekit[examples]"`, run the worker with `python -m urun_livekit.examples.native_room dev` (or `console` for local audio).
