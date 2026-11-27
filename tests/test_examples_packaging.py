@@ -21,6 +21,20 @@ def make_repo(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def test_staging_excludes_credential_files(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    examples = repo / "examples" / "native-room"
+    for name in (".env", ".env.local", "service.key", "cert.pem"):
+        (examples / name).write_text("secret\n", encoding="utf-8")
+
+    stage_examples(repo)
+
+    staged = repo / "src" / "urun_livekit" / "examples" / "native_room"
+    for name in (".env", ".env.local", "service.key", "cert.pem"):
+        assert not (staged / name).exists()
+    assert (staged / "agent.py").is_file()
+
+
 def test_stages_examples_as_package_modules(tmp_path: Path) -> None:
     repo = make_repo(tmp_path)
 

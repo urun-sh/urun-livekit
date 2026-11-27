@@ -57,7 +57,12 @@ def stage_examples(repo_root: Path) -> Path:
         shutil.copytree(
             example_dir,
             target,
-            ignore=shutil.ignore_patterns("__pycache__"),
+            # the wheel artifacts rule force-includes the staged tree despite
+            # .gitignore, so credential files must be excluded here as well;
+            # .env.* also drops .env.example templates, which no example uses
+            ignore=shutil.ignore_patterns(
+                "__pycache__", ".env", ".env.*", "*.key", "*.pem"
+            ),
         )
         (target / "__init__.py").write_text(
             f'"""Staged from examples/{example_dir.name}."""\n', encoding="utf-8"
