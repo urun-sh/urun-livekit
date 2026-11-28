@@ -1,5 +1,9 @@
+# The backend is pinned so a release retry resolves the same build backend
+# version as the original run: metadata output changes between hatchling
+# releases, and a retry that rebuilt differently would fail the release
+# workflow's digest verification against what PyPI already serves.
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
