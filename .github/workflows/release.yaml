@@ -348,11 +348,14 @@ jobs:
               continue
             fi
             if grep -qF -- "$f" <<<"$body"; then
-              # Listed by the simple index but not yet by the JSON API
-              # (propagation skew): its digest cannot be verified, and PyPI
-              # rejects a reused filename, so it is never staged.
-              echo "The simple index lists ${f} but the JSON API does not yet; not staging it."
-              continue
+              # Listed by the simple index but not served per the JSON API:
+              # the two views disagree, the file's digest cannot be
+              # verified, and PyPI rejects a reused filename — so nothing
+              # may be staged. Uploading the other file would grow the
+              # release while the listed file stays unverified, and an
+              # upload cannot be undone.
+              echo "::error::the simple index lists ${f} for v${VERSION} but the per-version JSON API does not; the two views disagree, so no file can be staged safely. Re-dispatch this workflow from the tag once they agree."
+              exit 1
             fi
             upload="${upload} ${f}"
           done
@@ -411,32 +414,46 @@ jobs:
           fi
           # Prerelease and Latest are independent release settings, and the
           # tag decides both. sync_classification corrects whichever an
-          # older run or an out-of-band edit left wrong; the edit applies
-          # only to this tag's own release, so it never promotes an older
-          # final release over a newer one.
+          # older run or an out-of-band edit left wrong. GitHub's CLI (the
+          # 2.46 on the runner images) has no isLatest field for
+          # `gh release view --json`, so the Latest pointer is read from
+          # the repository's latest release, and this tag may claim it
+          # only while it is also the repository's newest final release —
+          # a retried older tag must never promote itself over a newer
+          # one. The pointer can never name a prerelease, so a prerelease
+          # needs no Latest correction.
           sync_classification() {
-            local state="$1" want_pre="$2"
+            local state="$1" want_pre="$2" latest_tag="$3" newest_final="$4"
             local edits=()
-            local got_pre got_latest want_latest
+            local got_pre is_latest
             got_pre="$(jq -rn --argjson s "$state" '$s.isPrerelease')"
-            got_latest="$(jq -rn --argjson s "$state" '$s.isLatest')"
-            if [ "$want_pre" = "true" ]; then want_latest="false"; else want_latest="true"; fi
-            if [ "$got_pre" != "$want_pre" ]; then
-              if [ "$want_pre" = "true" ]; then
+            if [ "$latest_tag" = "v${VERSION}" ]; then is_latest=true; else is_latest=false; fi
+            if [ "$want_pre" = "true" ]; then
+              if [ "$got_pre" != "true" ]; then
                 edits+=(--prerelease)
-              else
+              fi
+            else
+              if [ "$got_pre" != "false" ]; then
                 edits+=(--prerelease=false)
               fi
-            fi
-            if [ "$got_latest" != "$want_latest" ]; then
-              edits+=("--latest=$want_latest")
+              if [ "$is_latest" != "true" ] && [ "$newest_final" = "v${VERSION}" ]; then
+                edits+=(--latest)
+              fi
             fi
             if [ "${#edits[@]}" -gt 0 ]; then
-              echo "Release v${VERSION} is marked prerelease=${got_pre} latest=${got_latest} but the tag says prerelease=${want_pre} latest=${want_latest}; correcting."
+              echo "Release v${VERSION} is marked prerelease=${got_pre} latest=${is_latest} but the tag says prerelease=${want_pre} latest=$(if [ "$want_pre" = "true" ]; then echo false; else echo true; fi); correcting."
               gh release edit "v${VERSION}" --repo "$GITHUB_REPOSITORY" "${edits[@]}"
             fi
           }
-          state="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,isLatest,assets 2>/dev/null || true)"
+          state="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets 2>/dev/null || true)"
+          # `gh release view` without a tag names the repository's latest
+          # release (never a draft or prerelease); empty when none exists.
+          latest_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          # The newest final release by published time, so a retried older
+          # tag does not steal Latest from a newer one.
+          newest_final="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // ""' \
+            2>/dev/null || true)"
           if [ -n "$state" ] && [ "$(jq -rn --arg s "$sdist" --arg w "$wheel" \
               --argjson state "$state" \
               '($state.isDraft == false) and (([$s, $w] - [$state.assets[].name]) | length == 0)')" = "true" ]; then
@@ -457,7 +474,7 @@ jobs:
             done
             # Repair a release classified by an older run: the tag, not
             # the flags of whichever run first published it, decides.
-            sync_classification "$state" "$PRERELEASE"
+            sync_classification "$state" "$PRERELEASE" "$latest_tag" "$newest_final"
             echo "Published release v${VERSION} already carries both distributions with this build's digests; skipping."
             exit 0
           fi
@@ -522,7 +539,7 @@ jobs:
           if [ "$is_draft" = "true" ]; then
             gh release edit "v${VERSION}" --repo "$GITHUB_REPOSITORY" --draft=false "${classify[@]}"
           else
-            sync_classification "$state" "$PRERELEASE"
+            sync_classification "$state" "$PRERELEASE" "$latest_tag" "$newest_final"
           fi
 
   # A publish that reports success without the registry serving the version
@@ -536,7 +553,11 @@ jobs:
     needs: [version, python-gate, publish]
     if: ${{ github.repository == 'urun-sh/urun-livekit' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Worst-case budgets inside the job: index poll 30 attempts × (15s
+    # fetch + 15s sleep) ≈ 15 min, clean-cache resolution 20 attempts ×
+    # 30s sleep + fetch time ≈ 11 min, downloads and the clean install a
+    # few minutes more.
+    timeout-minutes: 40
     steps:
       - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
         with:
@@ -561,9 +582,9 @@ jobs:
           # retry path (exit 75), a digest mismatch fails immediately.
           index="$(mktemp)"
           downloads="$(mktemp -d)"
-          for attempt in $(seq 1 40); do
+          for attempt in $(seq 1 30); do
             code="$(curl -fsS -H 'Cache-Control: no-cache' -o "$index" \
-                -w '%{http_code}' --max-time 30 \
+                -w '%{http_code}' --max-time 15 \
                 https://pypi.org/simple/urun-livekit/ 2>/dev/null || true)"
             if [ "$code" != 200 ]; then
               echo "Simple index not answering with 200 (attempt ${attempt}, code ${code}); retrying in 15s."
@@ -582,6 +603,7 @@ jobs:
             out="$(python3 - "$index" "$downloads" "$SDIST" "$WHEEL" \
                 "$SDIST_SHA256" "$WHEEL_SHA256" <<'PY'
           import hashlib
+          import http.client
           import re
           import sys
           import urllib.parse
@@ -629,7 +651,10 @@ jobs:
                       timeout=60,
                   ) as response:
                       data = response.read()
-              except OSError as err:
+              except (OSError, http.client.HTTPException) as err:
+                  # IncompleteRead (a truncated download) is an
+                  # HTTPException, not an OSError, and both stay in the
+                  # retry path rather than failing the job.
                   print(f"::warning::downloading {name} from PyPI failed ({err}); will retry.")
                   sys.exit(75)
               got = hashlib.sha256(data).hexdigest()
@@ -662,7 +687,7 @@ jobs:
               exit "$status"
             fi
           done
-          echo "::error::PyPI upload reported success but https://pypi.org/simple/urun-livekit/ never served both v${VERSION} distributions within 10 minutes (last missing:${missing}) — phantom publish."
+          echo "::error::PyPI upload reported success but https://pypi.org/simple/urun-livekit/ never served both v${VERSION} distributions within 15 minutes (last missing:${missing}) — phantom publish."
           exit 1
       # The HTML simple index can propagate before the JSON variant uv
       # resolves against (separate CDN cache entries), so the poll above
