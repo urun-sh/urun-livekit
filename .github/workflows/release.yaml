@@ -389,9 +389,13 @@ jobs:
     # release in the window between the eligibility decision and the
     # write. Queued runs are kept, not cancelled — a retried tag waits its
     # turn and then decides against the releases that exist at its write
-    # time. The build and publish jobs above stay parallel per tag.
+    # time. queue: max preserves up to 100 pending runs; the default keeps
+    # only one pending run and cancels it when a newer one arrives, which
+    # could drop a tag whose distributions are already on the registry.
+    # The build and publish jobs above stay parallel per tag.
     concurrency:
       group: release-github-release-${{ github.repository }}
+      queue: max
       cancel-in-progress: false
     permissions:
       contents: write
