@@ -384,6 +384,15 @@ jobs:
     if: ${{ github.repository == 'urun-sh/urun-livekit' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Latest-pointer writes serialize across tags: two runs publishing at
+    # the same time could otherwise hand the pointer to an older final
+    # release in the window between the eligibility decision and the
+    # write. Queued runs are kept, not cancelled — a retried tag waits its
+    # turn and then decides against the releases that exist at its write
+    # time. The build and publish jobs above stay parallel per tag.
+    concurrency:
+      group: release-github-release-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
