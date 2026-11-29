@@ -415,25 +415,21 @@ jobs:
           # release with a higher version exists, so a retried older tag —
           # whether missing, draft, partial, or re-created with a fresh
           # timestamp — never promotes itself over a newer one. The
-          # comparison is version-aware, not creation-order based. The
-          # list is newest-created first, so a higher version could in
-          # principle fall off the first 100 entries only in a repository
-          # that published 100+ releases after it.
-          releases_json="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null)" || {
-            echo "::error::could not list the repository's releases; cannot decide whether v${VERSION} may hold the Latest pointer. Re-dispatch this workflow from the tag once the GitHub API is reachable."
-            exit 1
-          }
-          may_be_latest="$(python3 - "$releases_json" "$VERSION" <<'PY'
+          # comparison is version-aware, not creation-order based, and
+          # every release page is consulted, so a newer final is seen no
+          # matter how many releases followed it.
+          latest_py="$(mktemp)"
+          cat > "$latest_py" <<'PY'
           import json
           import re
           import sys
 
           def version_key(tag):
-              # Canonical PEP 440 (the version gate rejects anything else),
-              # with the tag's leading v stripped. Zero-padded equivalents
-              # such as 1.0 and 1.0.0 compare as distinct (the longer form
-              # wins), so two releases of one version never both claim
-              # Latest.
+              # PEP 440 ordering (the version gate rejects anything else),
+              # with the tag's leading v stripped. Release segments compare
+              # zero-padded (1.0 == 1.0.0), an explicit .postN sorts above
+              # the base release even for .post0, and a .dev sorts below
+              # the segment it belongs to.
               v = tag[1:] if tag.startswith(("v", "V")) else tag
               m = re.fullmatch(
                   r"(?:(?P<epoch>\d+)!)?"
@@ -445,56 +441,116 @@ jobs:
               )
               if m is None:
                   return None
-              if m.group("dev"):
-                  pre = (0, -1, int(m.group("dev")))
-              elif m.group("pre"):
+              release = [int(part) for part in m.group("release").split(".")]
+              while len(release) > 1 and release[-1] == 0:
+                  release.pop()
+              if m.group("pre"):
                   pre = (0, {"a": 0, "b": 1, "rc": 2}[m.group("pre")], int(m.group("pre_n")))
+              elif m.group("post") is None and m.group("dev") is not None:
+                  pre = (-1, 0, 0)
               else:
                   pre = (1, 0, 0)
               return (
                   int(m.group("epoch") or 0),
-                  tuple(int(part) for part in m.group("release").split(".")),
+                  tuple(release),
                   pre,
-                  int(m.group("post") or 0),
-                  -int(m.group("dev") or 0),
+                  int(m.group("post")) if m.group("post") is not None else -1,
+                  # A .dev sorts below the same version without one, and a
+                  # higher dev number sorts above a lower one.
+                  (-1, int(m.group("dev"))) if m.group("dev") is not None else (0, 0),
               )
 
-          ours = version_key(sys.argv[2])
-          newer = [
-              release["tag_name"]
-              for release in json.loads(sys.argv[1])
-              if not release["draft"]
-              and not release["prerelease"]
-              and version_key(release["tag_name"])
-              and version_key(release["tag_name"]) > ours
-          ]
-          print("no" if newer else "yes")
+          # One page of the repository's releases on stdin, our version as
+          # argv[1]. "newer" ends the search: a final, non-prerelease
+          # release with a higher version exists, so this release may not
+          # hold Latest. "none" rules this page out. An unparseable version
+          # of ours also reports "newer": without a comparable version the
+          # release must not claim Latest.
+          ours = version_key(sys.argv[1])
+          if ours is None:
+              print("newer")
+              sys.exit(0)
+          found = False
+          for release in json.load(sys.stdin):
+              if release["draft"] or release["prerelease"]:
+                  continue
+              key = version_key(release["tag_name"])
+              if key is not None and key > ours:
+                  found = True
+                  break
+          print("newer" if found else "none")
           PY
-          )"
+          # The decision is re-made at every write (create, draft publish,
+          # and sync): a newer final release can be published while this
+          # job uploads its assets, so a decision made once could be stale
+          # by the time the pointer is written.
+          decide_may_be_latest() {
+            local page page_json verdict
+            page=1
+            while [ "$page" -le 100 ]; do
+              page_json="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page" 2>/dev/null)" || {
+                echo "::error::could not list the repository's releases; cannot decide whether v${VERSION} may hold the Latest pointer. Re-dispatch this workflow from the tag once the GitHub API is reachable." >&2
+                return 1
+              }
+              verdict="$(printf '%s' "$page_json" | python3 "$latest_py" "$VERSION")"
+              case "$verdict" in
+                newer)
+                  echo no
+                  return 0
+                  ;;
+                none) ;;
+                *)
+                  echo "::error::could not compare the repository's releases against v${VERSION}." >&2
+                  return 1
+                  ;;
+              esac
+              if [ "$(jq 'length' <<<"$page_json")" -lt 100 ]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+            if [ "$page" -gt 100 ]; then
+              echo "::error::the repository has more than 10000 releases; cannot decide whether v${VERSION} may hold the Latest pointer." >&2
+              return 1
+            fi
+            echo yes
+          }
           # The tag decides the release class: an rc/dev version publishes
           # as a prerelease (never "latest"); a final version publishes as
-          # the latest release, but only while it is the newest final —
-          # may_be_latest guards every path that publishes this release
-          # (create, draft publish) as well as the sync below.
-          if [ "$PRERELEASE" = "true" ]; then
-            classify=(--prerelease)
-          else
-            classify=(--prerelease=false)
-            if [ "$may_be_latest" = "yes" ]; then
-              classify+=(--latest)
+          # the latest release only while it is the newest final, and pins
+          # --latest=false otherwise — with no Latest flag, gh release
+          # create would let the server promote the release by its
+          # date-and-version rule. Every publish path builds its
+          # classification at write time.
+          build_classify() {
+            if [ "$PRERELEASE" = "true" ]; then
+              classify=(--prerelease)
+            else
+              local may_be_latest
+              may_be_latest="$(decide_may_be_latest)" || return 1
+              classify=(--prerelease=false)
+              if [ "$may_be_latest" = "yes" ]; then
+                classify+=(--latest)
+              else
+                classify+=(--latest=false)
+              fi
             fi
-          fi
+          }
           # Prerelease and Latest are independent release settings, and the
           # tag decides both. sync_classification corrects whichever an
           # older run or an out-of-band edit left wrong. GitHub's CLI (the
           # 2.46 on the runner images) has no isLatest field for
           # `gh release view --json`, so the Latest pointer is read from
-          # the repository's latest release. The pointer can never name a
+          # the repository's latest release, which may have moved on since
+          # it was read — a stale pointer name is safe in both directions:
+          # missing a correction here only leaves the pointer where a newer
+          # release put it, and a redundant correction pins this release
+          # without moving the pointer. The pointer can never name a
           # prerelease, so a prerelease needs no Latest correction.
           sync_classification() {
-            local state="$1" want_pre="$2" latest_tag="$3" may_be_latest="$4"
+            local state="$1" want_pre="$2" latest_tag="$3"
             local edits=()
-            local got_pre is_latest
+            local got_pre is_latest may_be_latest
             got_pre="$(jq -rn --argjson s "$state" '$s.isPrerelease')"
             if [ "$latest_tag" = "v${VERSION}" ]; then is_latest=true; else is_latest=false; fi
             if [ "$want_pre" = "true" ]; then
@@ -505,8 +561,16 @@ jobs:
               if [ "$got_pre" != "false" ]; then
                 edits+=(--prerelease=false)
               fi
-              if [ "$is_latest" != "true" ] && [ "$may_be_latest" = "yes" ]; then
-                edits+=(--latest)
+              if [ "$is_latest" != "true" ]; then
+                may_be_latest="$(decide_may_be_latest)" || return 1
+                if [ "$may_be_latest" = "yes" ]; then
+                  edits+=(--latest)
+                else
+                  # Pin the release away from Latest explicitly, so an
+                  # out-of-band make_latest or the server's legacy rule
+                  # cannot hand the pointer to an older version.
+                  edits+=(--latest=false)
+                fi
               fi
             fi
             if [ "${#edits[@]}" -gt 0 ]; then
@@ -534,7 +598,7 @@ jobs:
             done
             # Repair a release classified by an older run: the tag, not
             # the flags of whichever run first published it, decides.
-            sync_classification "$state" "$PRERELEASE" "$latest_tag" "$may_be_latest"
+            sync_classification "$state" "$PRERELEASE" "$latest_tag"
             echo "Published release v${VERSION} already carries both distributions with this build's digests; skipping."
             exit 0
           fi
@@ -544,6 +608,7 @@ jobs:
             # attaching these distributions to a release the tag does not
             # name. A deleted tag must be restored on the built commit
             # before a retry.
+            build_classify
             gh release create "v${VERSION}" dist/urun_livekit-* \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
@@ -597,9 +662,10 @@ jobs:
               --repo "$GITHUB_REPOSITORY"
           fi
           if [ "$is_draft" = "true" ]; then
+            build_classify
             gh release edit "v${VERSION}" --repo "$GITHUB_REPOSITORY" --draft=false "${classify[@]}"
           else
-            sync_classification "$state" "$PRERELEASE" "$latest_tag" "$may_be_latest"
+            sync_classification "$state" "$PRERELEASE" "$latest_tag"
           fi
 
   # A publish that reports success without the registry serving the version
