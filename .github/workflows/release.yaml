@@ -1,0 +1,874 @@
+name: release
+
+# Tag-triggered release for the public package, matching urun-pipecat's flow:
+# the tag IS the release decision. Publishing happens only for a v* tag
+# whose version matches pyproject.toml, after the release candidate passes
+# the clean-consumer gate. workflow_dispatch exists only to re-run a failed
+# publish from the same tag (dispatch from a branch fails the version
+# assertion).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: ${{ github.repository == 'urun-sh/urun-livekit' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.versions.outputs.version }}
+      prerelease: ${{ steps.versions.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Assert the release tag matches the package version
+        id: versions
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*) version="${GITHUB_REF#refs/tags/v}" ;;
+            *)
+              echo "::error::release runs only from a v* tag ref (got ${GITHUB_REF}). For a re-run, dispatch this workflow from the tag."
+              exit 1
+              ;;
+          esac
+          py="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "$version" != "$py" ]; then
+            echo "::error::tag v${version} does not match pyproject.toml version (${py}); fix the version and re-tag."
+            exit 1
+          fi
+          # urun-livekit ships one package from the repo root, so the wheel
+          # embeds the root LICENSE and there is no per-package copy to diff
+          # (sense-sdk checks its python/ and typescript/ copies here).
+          test -f LICENSE
+          # The tag decides the release class, so it must be a canonical,
+          # PyPI-publishable PEP 440 string: rc/dev segments make a
+          # prerelease (never "latest"); post releases are final. Parse
+          # with the stdlib — the runner makes no packaging guarantee — and
+          # refuse anything non-canonical rather than guessing: no leading
+          # zeros (they normalize away, so the tag would not match the
+          # published version string) and no local labels (+…, which PyPI
+          # rejects outright).
+          python3 - "$version" "$GITHUB_OUTPUT" <<'PY'
+          import re
+          import sys
+
+          version, out_path = sys.argv[1], sys.argv[2]
+          m = re.fullmatch(
+              r"(?:(?:0|[1-9][0-9]*)!)?"                # epoch
+              r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*"  # release
+              r"(?:(?P<pre>a|b|rc)(?:0|[1-9][0-9]*))?"  # pre
+              r"(?:\.post(?:0|[1-9][0-9]*))?"           # post
+              r"(?:\.dev(?P<dev>(?:0|[1-9][0-9]*)))?",  # dev; no local labels
+              version,
+          )
+          if m is None:
+              print(
+                  f"::error::tag v{version} is not a canonical, PyPI-publishable "
+                  "PEP 440 version (expected e.g. v0.2.0 or v0.2.0rc1; no "
+                  "leading zeros, no +local labels); re-tag canonically."
+              )
+              sys.exit(1)
+          prerelease = "true" if (m.group("pre") or m.group("dev")) else "false"
+          with open(out_path, "a", encoding="utf-8") as f:
+              f.write(f"prerelease={prerelease}\n")
+          print(f"Releasing urun-livekit v{version} (prerelease={prerelease}).")
+          PY
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  # Build the exact distributions that will be published and run the
+  # clean-consumer check against the built wheel. The publish job ships these
+  # artifacts — never a rebuild — so the gate result applies to the release.
+  # The job also publishes the exact built filenames: PEP 440 normalizes
+  # versions in filenames (a v0.2.0-rc1 tag produces 0.2.0rc1 files), so the
+  # publish and verify jobs search the index for the basenames built here
+  # instead of names reconstructed from the tag.
+  python-gate:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sdist: ${{ steps.names.outputs.sdist }}
+      wheel: ${{ steps.names.outputs.wheel }}
+      sdist_sha256: ${{ steps.names.outputs.sdist_sha256 }}
+      wheel_sha256: ${{ steps.names.outputs.wheel_sha256 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - name: Build the release distributions (sdist + wheel)
+        run: uv build
+      - name: Record the built distribution filenames
+        id: names
+        run: |
+          set -euo pipefail
+          sdist="$(basename "$(ls dist/urun_livekit-*.tar.gz)")"
+          wheel="$(basename "$(ls dist/urun_livekit-*.whl)")"
+          echo "sdist=${sdist}" >> "$GITHUB_OUTPUT"
+          echo "wheel=${wheel}" >> "$GITHUB_OUTPUT"
+          # The digests let the verify job prove PyPI serves this build's
+          # bytes: it downloads both files from the registry and compares.
+          echo "sdist_sha256=$(sha256sum "dist/$sdist" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "wheel_sha256=$(sha256sum "dist/$wheel" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "Built ${sdist} and ${wheel}."
+      - name: Upload the distributions for the publish job
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: python-dist
+          path: dist/urun_livekit-*
+          if-no-files-found: error
+      - name: Install the wheel into a clean consumer outside the checkout
+        run: |
+          set -euo pipefail
+          CONSUMER="$RUNNER_TEMP/py-consumer"
+          mkdir -p "$CONSUMER"
+          cp dist/urun_livekit-*.whl "$RUNNER_TEMP/"
+          uv venv "$CONSUMER/.venv"
+          uv pip install --python "$CONSUMER/.venv/bin/python" \
+            "$RUNNER_TEMP"/urun_livekit-*.whl
+      - name: Check the installed wheel imports and reports the release version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/py-consumer"
+          .venv/bin/python - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          import urun_livekit
+          from urun_livekit import DEFAULT_BASE_URL, RealtimeModel, STT
+          # The wheel must carry the staged native-room example, and its
+          # module must resolve the entrypoint by package-relative import so
+          # job subprocesses can unpickle it.
+          from urun_livekit.examples.native_room import agent
+
+          assert urun_livekit.__version__ == os.environ["VERSION"], (
+              urun_livekit.__version__,
+              os.environ["VERSION"],
+          )
+          print("clean consumer imports urun_livekit", urun_livekit.__version__)
+          # The `python -m` entry point must come up and parse args from the
+          # installed wheel alone; a command is required (bare runs print
+          # help and exit).
+          subprocess.run(
+              [sys.executable, "-m", "urun_livekit.examples.native_room", "--help"],
+              check=True,
+          )
+          print("clean consumer runs urun_livekit.examples.native_room --help")
+          PY
+
+  publish:
+    needs: [version, python-gate]
+    if: ${{ github.repository == 'urun-sh/urun-livekit' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # PyPI trusted publishing validates this environment name against the
+    # pending publisher configured on pypi.org.
+    environment: pypi
+    # The OIDC publishing token never shares a job with repository write
+    # access; the GitHub release is created by a separate job below.
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download the distributions built by python-gate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: python-dist
+          merge-multiple: true
+          path: dist
+      - name: List distributions
+        run: ls -l dist/
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - name: Check package metadata
+        # twine 6.x rejects hatchling's Metadata-Version 2.5 (the sense-sdk
+        # v0.1.0 publish died on "not a valid metadata version"); 7.0.0
+        # accepts it.
+        run: uvx --from twine==7.0.0 twine check dist/urun_livekit-*
+      # A failed index fetch is not evidence that the release is absent, so
+      # fetch the whole response (with retries) before deciding anything.
+      # An interrupted run may also leave PyPI serving only part of the
+      # release. PyPI rejects reused filenames, so the only valid resume
+      # is uploading files PyPI does not serve yet, never re-uploading a
+      # listed name. Every file PyPI serves for this version must first be
+      # proven to be THIS build's bytes via the per-version JSON API — a
+      # mismatch would otherwise publish a mixed release (fresh sdist + old
+      # wheel) and attach rebuilt artifacts to the GitHub release while
+      # PyPI keeps serving the original bytes.
+      - name: Compare the release candidate against what PyPI serves
+        id: pypi-state
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SDIST: ${{ needs.python-gate.outputs.sdist }}
+          WHEEL: ${{ needs.python-gate.outputs.wheel }}
+        run: |
+          set -euo pipefail
+          index="$(mktemp)"
+          code="000"
+          # curl without --fail exits 0 on a served error page, so success is
+          # decided by the status code: only 200/404 count as a usable answer.
+          fetched=false
+          for attempt in $(seq 1 5); do
+            if code="$(curl -sS -H 'Cache-Control: no-cache' -o "$index" \
+                -w '%{http_code}' --max-time 30 \
+                https://pypi.org/simple/urun-livekit/)"; then
+              case "$code" in
+                200|404) fetched=true; break ;;
+              esac
+            fi
+            echo "Simple index fetch failed (attempt ${attempt}, code ${code}); retrying in 10s."
+            sleep 10
+          done
+          body=""
+          if [ "$fetched" != true ]; then
+            echo "::error::https://pypi.org/simple/urun-livekit/ did not answer with a usable 200 or 404 after 5 attempts (last code ${code}); cannot decide what PyPI serves for v${VERSION}. Re-dispatch this workflow from the tag once PyPI is reachable."
+            exit 1
+          fi
+          case "$code" in
+            200) body="$(cat "$index")" ;;
+            404) echo "No urun-livekit project on PyPI yet; first release." ;;
+          esac
+          rm -f "$index"
+          missing=""
+          present=""
+          for f in "${SDIST}" "${WHEEL}"; do
+            if grep -qF -- "$f" <<<"$body"; then
+              present="${present} ${f}"
+            else
+              missing="${missing} ${f}"
+            fi
+          done
+          # The simple index covers the whole project, so it cannot say what
+          # PyPI serves for this version specifically: a build-tagged wheel
+          # (urun_livekit-0.1.0-1-py3-none-any.whl) or any other same-version
+          # file matches neither built name. The per-version JSON API is the
+          # source of truth for this version's files: before staging
+          # anything, every file it lists must be one of this build's two
+          # distributions with a matching digest — anything else means PyPI
+          # holds bytes this build did not produce, and no upload may sit
+          # next to them.
+          json=""
+          if [ "$code" = 200 ] || [ -n "$present" ]; then
+            json_file="$(mktemp)"
+            code_json="000"
+            fetched_json=false
+            for attempt in $(seq 1 5); do
+              if code_json="$(curl -sS -H 'Cache-Control: no-cache' -o "$json_file" \
+                  -w '%{http_code}' --max-time 30 \
+                  "https://pypi.org/pypi/urun-livekit/${VERSION}/json")"; then
+                case "$code_json" in
+                  200|404) fetched_json=true; break ;;
+                esac
+              fi
+              echo "PyPI JSON API fetch failed (attempt ${attempt}, code ${code_json}); retrying in 10s."
+              sleep 10
+            done
+            if [ "$fetched_json" != true ]; then
+              echo "::error::the PyPI JSON API did not answer with a usable 200 or 404 after 5 attempts (last code ${code_json}); cannot verify what PyPI serves for v${VERSION}, refusing to upload anything. Re-dispatch this workflow from the tag once PyPI is reachable."
+              exit 1
+            fi
+            case "$code_json" in
+              200) json="$(cat "$json_file")" ;;
+              404)
+                if [ -n "$present" ]; then
+                  echo "::error::the simple index lists v${VERSION} files but the PyPI JSON API does not know the version; the two views disagree, so nothing can be verified. Re-dispatch this workflow from the tag once they agree."
+                  exit 1
+                fi
+                echo "No v${VERSION} files on PyPI yet."
+                ;;
+            esac
+            rm -f "$json_file"
+          fi
+          served="none"
+          if [ -n "$json" ]; then
+            out="$(python3 - "$json" "$VERSION" "$SDIST" "$WHEEL" dist <<'PY'
+          import hashlib
+          import json
+          import sys
+
+          json_body, version, sdist, wheel, dist = sys.argv[1:6]
+          built = {sdist, wheel}
+          served = []
+          for u in json.loads(json_body).get("urls", []):
+              name = u["filename"]
+              if name not in built:
+                  print(
+                      f"::error::PyPI serves {name} for v{version}; this build "
+                      "did not produce that file, so nothing may be uploaded "
+                      "next to it. Re-cut the release as a new version instead."
+                  )
+                  sys.exit(1)
+              want = hashlib.sha256(open(f"{dist}/{name}", "rb").read()).hexdigest()
+              got = (u.get("digests") or {}).get("sha256", "")
+              if not got:
+                  print(
+                      f"::error::PyPI lists {name} for v{version} but its digest "
+                      "is missing from the JSON API; refusing to upload anything. "
+                      "Re-dispatch this workflow from the tag."
+                  )
+                  sys.exit(1)
+              if got != want:
+                  print(
+                      f"::error::dist/{name} was rebuilt with different bytes "
+                      f"than PyPI serves for v{version} (local {want}, PyPI {got}). "
+                      "Resume only with the exact original artifact if you still "
+                      "have it, or re-cut the release as a new version: yanking "
+                      "does not unblock a re-upload (the file stays listed) and "
+                      "PyPI rejects a reused filename. Do not re-attach rebuilt "
+                      "artifacts to the GitHub release."
+                  )
+                  sys.exit(1)
+              served.append(name)
+              print(f"PyPI serves {name} with this build's digest.")
+          print("SERVED=" + (" ".join(served) if served else "none"))
+          PY
+          )"
+            echo "$out"
+            served="$(sed -n 's/^SERVED=//p' <<<"$out")"
+          fi
+          upload=""
+          for f in "${SDIST}" "${WHEEL}"; do
+            if grep -qF -- "$f" <<<"$served"; then
+              continue
+            fi
+            if grep -qF -- "$f" <<<"$body"; then
+              # Listed by the simple index but not served per the JSON API:
+              # the two views disagree, the file's digest cannot be
+              # verified, and PyPI rejects a reused filename — so nothing
+              # may be staged. Uploading the other file would grow the
+              # release while the listed file stays unverified, and an
+              # upload cannot be undone.
+              echo "::error::the simple index lists ${f} for v${VERSION} but the per-version JSON API does not; the two views disagree, so no file can be staged safely. Re-dispatch this workflow from the tag once they agree."
+              exit 1
+            fi
+            upload="${upload} ${f}"
+          done
+          if [ -z "${upload//[[:space:]]/}" ]; then
+            echo "PyPI already serves every v${VERSION} distribution with a matching digest; skipping the upload."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "upload_dir=dist" >> "$GITHUB_OUTPUT"
+          else
+            echo "Uploading:${upload} (every file PyPI serves for v${VERSION} verified identical to this build)."
+            mkdir -p dist-upload
+            for f in $upload; do cp "dist/$f" "dist-upload/$f"; done
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "upload_dir=dist-upload" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish to PyPI (trusted publishing)
+        if: ${{ steps.pypi-state.outputs.skip != 'true' }}
+        # SHA-pinned like every other action. The action pulls its prebuilt
+        # image tagged with this ref (ghcr.io/pypa/gh-action-pypi-publish:<sha>).
+        # v1.14.3 fixes GHSA-5xjx-3w67-w9x9 and ships twine 7.0.0 (Metadata 2.5).
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: ${{ steps.pypi-state.outputs.upload_dir }}
+
+  github-release:
+    needs: [version, publish, verify]
+    if: ${{ github.repository == 'urun-sh/urun-livekit' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Latest-pointer writes serialize across tags: two runs publishing at
+    # the same time could otherwise hand the pointer to an older final
+    # release in the window between the eligibility decision and the
+    # write. Queued runs are kept, not cancelled — a retried tag waits its
+    # turn and then decides against the releases that exist at its write
+    # time. queue: max preserves up to 100 pending runs; the default keeps
+    # only one pending run and cancels it when a newer one arrives, which
+    # could drop a tag whose distributions are already on the registry.
+    # The build and publish jobs above stay parallel per tag.
+    concurrency:
+      group: release-github-release-${{ github.repository }}
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download the distributions built by python-gate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: python-dist
+          merge-multiple: true
+          path: dist
+      - name: Create or complete the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          # No checkout in this job: gh needs the repository passed
+          # explicitly instead of inferring it from a remote.
+          sdist="$(basename "$(ls dist/urun_livekit-*.tar.gz)")"
+          wheel="$(basename "$(ls dist/urun_livekit-*.whl)")"
+          state="$(gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets 2>/dev/null || true)"
+          # `gh release view` without a tag names the repository's latest
+          # release (never a draft or prerelease); empty when none exists.
+          # A failed lookup means "the pointer is not ours" — the dangerous
+          # direction (claiming Latest over a newer release) is decided
+          # below, independently of this lookup.
+          latest_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          # May v${VERSION} hold the Latest pointer? Only while no final
+          # release with a higher version exists, so a retried older tag —
+          # whether missing, draft, partial, or re-created with a fresh
+          # timestamp — never promotes itself over a newer one. The
+          # comparison is version-aware, not creation-order based, and
+          # every release page is consulted, so a newer final is seen no
+          # matter how many releases followed it.
+          latest_py="$(mktemp)"
+          cat > "$latest_py" <<'PY'
+          import json
+          import re
+          import sys
+
+          def version_key(tag):
+              # PEP 440 ordering (the version gate rejects anything else),
+              # with the tag's leading v stripped. Release segments compare
+              # zero-padded (1.0 == 1.0.0), an explicit .postN sorts above
+              # the base release even for .post0, and a .dev sorts below
+              # the segment it belongs to.
+              v = tag[1:] if tag.startswith(("v", "V")) else tag
+              m = re.fullmatch(
+                  r"(?:(?P<epoch>\d+)!)?"
+                  r"(?P<release>\d+(?:\.\d+)*)"
+                  r"(?:(?P<pre>a|b|rc)(?P<pre_n>\d+))?"
+                  r"(?:\.post(?P<post>\d+))?"
+                  r"(?:\.dev(?P<dev>\d+))?",
+                  v,
+              )
+              if m is None:
+                  return None
+              release = [int(part) for part in m.group("release").split(".")]
+              while len(release) > 1 and release[-1] == 0:
+                  release.pop()
+              if m.group("pre"):
+                  pre = (0, {"a": 0, "b": 1, "rc": 2}[m.group("pre")], int(m.group("pre_n")))
+              elif m.group("post") is None and m.group("dev") is not None:
+                  pre = (-1, 0, 0)
+              else:
+                  pre = (1, 0, 0)
+              return (
+                  int(m.group("epoch") or 0),
+                  tuple(release),
+                  pre,
+                  int(m.group("post")) if m.group("post") is not None else -1,
+                  # A .dev sorts below the same version without one, and a
+                  # higher dev number sorts above a lower one.
+                  (-1, int(m.group("dev"))) if m.group("dev") is not None else (0, 0),
+              )
+
+          # One page of the repository's releases on stdin, our version as
+          # argv[1]. "newer" ends the search: a final, non-prerelease
+          # release with a higher version exists, so this release may not
+          # hold Latest. "none" rules this page out. An unparseable version
+          # of ours also reports "newer": without a comparable version the
+          # release must not claim Latest.
+          ours = version_key(sys.argv[1])
+          if ours is None:
+              print("newer")
+              sys.exit(0)
+          found = False
+          for release in json.load(sys.stdin):
+              if release["draft"] or release["prerelease"]:
+                  continue
+              key = version_key(release["tag_name"])
+              # A published final whose tag cannot be ranked also blocks
+              # Latest: the tag may normalize to a higher version in a
+              # spelling this comparator does not implement, and this
+              # release must not promote itself over what it cannot rank.
+              if key is None or key > ours:
+                  found = True
+                  break
+          print("newer" if found else "none")
+          PY
+          # The decision is re-made at every write (create, draft publish,
+          # and sync): a newer final release can be published while this
+          # job uploads its assets, so a decision made once could be stale
+          # by the time the pointer is written.
+          decide_may_be_latest() {
+            local page page_json verdict
+            page=1
+            while [ "$page" -le 100 ]; do
+              page_json="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page" 2>/dev/null)" || {
+                echo "::error::could not list the repository's releases; cannot decide whether v${VERSION} may hold the Latest pointer. Re-dispatch this workflow from the tag once the GitHub API is reachable." >&2
+                return 1
+              }
+              verdict="$(printf '%s' "$page_json" | python3 "$latest_py" "$VERSION")"
+              case "$verdict" in
+                newer)
+                  echo no
+                  return 0
+                  ;;
+                none) ;;
+                *)
+                  echo "::error::could not compare the repository's releases against v${VERSION}." >&2
+                  return 1
+                  ;;
+              esac
+              if [ "$(jq 'length' <<<"$page_json")" -lt 100 ]; then
+                break
+              fi
+              page=$((page + 1))
+            done
+            if [ "$page" -gt 100 ]; then
+              echo "::error::the repository has more than 10000 releases; cannot decide whether v${VERSION} may hold the Latest pointer." >&2
+              return 1
+            fi
+            echo yes
+          }
+          # The tag decides the release class: an rc/dev version publishes
+          # as a prerelease (never "latest"); a final version publishes as
+          # the latest release only while it is the newest final, and pins
+          # --latest=false otherwise — with no Latest flag, gh release
+          # create would let the server promote the release by its
+          # date-and-version rule. Every publish path builds its
+          # classification at write time.
+          build_classify() {
+            if [ "$PRERELEASE" = "true" ]; then
+              classify=(--prerelease)
+            else
+              local may_be_latest
+              may_be_latest="$(decide_may_be_latest)" || return 1
+              classify=(--prerelease=false)
+              if [ "$may_be_latest" = "yes" ]; then
+                classify+=(--latest)
+              else
+                classify+=(--latest=false)
+              fi
+            fi
+          }
+          # Prerelease and Latest are independent release settings, and the
+          # tag decides both. sync_classification corrects whichever an
+          # older run or an out-of-band edit left wrong. GitHub's CLI (the
+          # 2.46 on the runner images) has no isLatest field for
+          # `gh release view --json`, so the Latest pointer is read from
+          # the repository's latest release, which may have moved on since
+          # it was read. A stale name only risks a redundant edit: the
+          # eligibility decision itself is re-made here, and a redundant
+          # correction pins this release without moving the pointer. The
+          # pointer can never name a prerelease, so a prerelease needs no
+          # Latest correction.
+          sync_classification() {
+            local state="$1" want_pre="$2" latest_tag="$3"
+            local edits=()
+            local got_pre is_latest may_be_latest
+            got_pre="$(jq -rn --argjson s "$state" '$s.isPrerelease')"
+            if [ "$latest_tag" = "v${VERSION}" ]; then is_latest=true; else is_latest=false; fi
+            if [ "$want_pre" = "true" ]; then
+              if [ "$got_pre" != "true" ]; then
+                edits+=(--prerelease)
+              fi
+            else
+              if [ "$got_pre" != "false" ]; then
+                edits+=(--prerelease=false)
+              fi
+              may_be_latest="$(decide_may_be_latest)" || return 1
+              if [ "$may_be_latest" = "yes" ]; then
+                if [ "$is_latest" != "true" ]; then
+                  edits+=(--latest)
+                fi
+              else
+                # Pin the release away from Latest explicitly, also when the
+                # pointer still names it: a higher final release must hold
+                # Latest, whether it already took the pointer or published
+                # without claiming it.
+                edits+=(--latest=false)
+              fi
+            fi
+            if [ "${#edits[@]}" -gt 0 ]; then
+              echo "Release v${VERSION} is marked prerelease=${got_pre} latest=${is_latest} but the tag says prerelease=${want_pre} latest=$(if [ "$want_pre" = "true" ]; then echo false; else echo true; fi); correcting."
+              gh release edit "v${VERSION}" --repo "$GITHUB_REPOSITORY" "${edits[@]}"
+            fi
+          }
+          if [ -n "$state" ] && [ "$(jq -rn --arg s "$sdist" --arg w "$wheel" \
+              --argjson state "$state" \
+              '($state.isDraft == false) and (([$s, $w] - [$state.assets[].name]) | length == 0)')" = "true" ]; then
+            # Matching filenames are not proof: an asset can be replaced
+            # outside this workflow (gh release upload --clobber). The
+            # publish job verified PyPI's bytes; hold the GitHub release
+            # to the same standard before skipping.
+            verify_dir="$(mktemp -d)"
+            gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$sdist" --pattern "$wheel" --dir "$verify_dir"
+            for f in "$sdist" "$wheel"; do
+              want="$(sha256sum "dist/$f" | cut -d' ' -f1)"
+              got="$(sha256sum "$verify_dir/$f" | cut -d' ' -f1)"
+              if [ "$want" != "$got" ]; then
+                echo "::error::GitHub release v${VERSION} serves a ${f} whose bytes differ from this build (local ${want}, release ${got}); a filename match alone is not a verified release. Remove the release (or its mismatched assets) and re-dispatch this workflow from the tag."
+                exit 1
+              fi
+            done
+            # Repair a release classified by an older run: the tag, not
+            # the flags of whichever run first published it, decides.
+            sync_classification "$state" "$PRERELEASE" "$latest_tag"
+            echo "Published release v${VERSION} already carries both distributions with this build's digests; skipping."
+            exit 0
+          fi
+          if [ -z "$state" ]; then
+            # --verify-tag aborts when v${VERSION} is absent on the remote,
+            # instead of silently creating the tag at another commit and
+            # attaching these distributions to a release the tag does not
+            # name. A deleted tag must be restored on the built commit
+            # before a retry. The release starts as a draft without a
+            # Latest flag and is published through the draft path below,
+            # so the Latest decision reflects the releases that exist at
+            # publish time, after this build's assets are up — not the
+            # releases that existed before the upload.
+            gh release create "v${VERSION}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "v${VERSION}" \
+              --generate-notes \
+              --draft
+          fi
+          # A draft left by an interrupted run — including the fresh draft
+          # created above — or a published release missing an asset. Draft
+          # assets were never served: repopulate the draft wholesale with
+          # this build's bytes before publishing. A published release must
+          # never have a served asset quietly replaced: verify every
+          # distribution it already carries against this build, then upload
+          # only the missing ones — never report success on a draft.
+          if [ -n "$state" ]; then
+            is_draft="$(jq -rn --argjson state "$state" '$state.isDraft')"
+            missing=()
+            present=()
+            for f in "$sdist" "$wheel"; do
+              if jq -ern --arg f "$f" --argjson state "$state" \
+                  '([$state.assets[].name] | index($f)) != null' >/dev/null; then
+                present+=("$f")
+              else
+                missing+=("$f")
+              fi
+            done
+          else
+            is_draft=true
+            missing=("$sdist" "$wheel")
+            present=()
+          fi
+          if [ "$is_draft" = "true" ]; then
+            echo "Release v${VERSION} is a draft; repopulating it with this build's distributions and publishing it."
+            gh release upload "v${VERSION}" dist/urun_livekit-* \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            if [ "${#present[@]}" -gt 0 ]; then
+              resume_dir="$(mktemp -d)"
+              for f in "${present[@]}"; do
+                gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
+                  --pattern "$f" --dir "$resume_dir"
+                want="$(sha256sum "dist/$f" | cut -d' ' -f1)"
+                got="$(sha256sum "$resume_dir/$f" | cut -d' ' -f1)"
+                if [ "$want" != "$got" ]; then
+                  echo "::error::GitHub release v${VERSION} serves a ${f} whose bytes differ from this build (local ${want}, release ${got}); a filename match alone is not a verified release. Remove the release (or its mismatched assets) and re-dispatch this workflow from the tag."
+                  exit 1
+                fi
+              done
+            fi
+            files=()
+            for f in "${missing[@]}"; do
+              files+=("dist/$f")
+            done
+            echo "Release v${VERSION} is published but missing: ${missing[*]}; uploading only those (present assets verified: ${present[*]:-none})."
+            gh release upload "v${VERSION}" "${files[@]}" \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+          if [ "$is_draft" = "true" ]; then
+            build_classify
+            gh release edit "v${VERSION}" --repo "$GITHUB_REPOSITORY" --draft=false "${classify[@]}"
+          else
+            sync_classification "$state" "$PRERELEASE" "$latest_tag"
+          fi
+
+  # A publish that reports success without the registry serving the version
+  # is a phantom publish. Verify against the real public artifact from an
+  # empty environment: poll the simple index, download both distributions
+  # and verify their digests against the build, resolve through a cold uv
+  # cache, then install the verified wheel into a clean consumer and import
+  # it. This job executes distribution code, so it deliberately holds no
+  # OIDC identity and no write permissions.
+  verify:
+    needs: [version, python-gate, publish]
+    if: ${{ github.repository == 'urun-sh/urun-livekit' }}
+    runs-on: ubuntu-24.04
+    # Worst-case budgets inside the job: index poll 30 attempts × (15s
+    # fetch + 15s sleep) ≈ 15 min, clean-cache resolution 20 attempts ×
+    # 30s sleep + fetch time ≈ 11 min, downloads and the clean install a
+    # few minutes more.
+    timeout-minutes: 40
+    steps:
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - name: Set up Python
+        run: uv python install 3.12
+      - name: Verify PyPI simple index serves the release
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SDIST: ${{ needs.python-gate.outputs.sdist }}
+          WHEEL: ${{ needs.python-gate.outputs.wheel }}
+          SDIST_SHA256: ${{ needs.python-gate.outputs.sdist_sha256 }}
+          WHEEL_SHA256: ${{ needs.python-gate.outputs.wheel_sha256 }}
+        run: |
+          echo "Polling https://pypi.org/simple/urun-livekit/ for ${SDIST} and ${WHEEL}..."
+          # One explicit check per expected distribution — no line/occurrence
+          # counting (the index's HTML layout is not a contract). Adding a
+          # build target means adding its pattern here. Listing a filename
+          # is not serving it, so once both are listed the step downloads
+          # both exact files and requires each download to match the digest
+          # python-gate recorded; a transient download failure stays in the
+          # retry path (exit 75), a digest mismatch fails immediately.
+          index="$(mktemp)"
+          downloads="$(mktemp -d)"
+          for attempt in $(seq 1 30); do
+            code="$(curl -fsS -H 'Cache-Control: no-cache' -o "$index" \
+                -w '%{http_code}' --max-time 15 \
+                https://pypi.org/simple/urun-livekit/ 2>/dev/null || true)"
+            if [ "$code" != 200 ]; then
+              echo "Simple index not answering with 200 (attempt ${attempt}, code ${code}); retrying in 15s."
+              sleep 15
+              continue
+            fi
+            missing=""
+            grep -qF -- "${SDIST}" <"$index" || missing="${missing} sdist"
+            grep -qF -- "${WHEEL}" <"$index" || missing="${missing} wheel"
+            if [ -n "$missing" ]; then
+              echo "Still missing:${missing} (attempt ${attempt})"
+              sleep 15
+              continue
+            fi
+            echo "Simple index lists every v${VERSION} distribution (attempt ${attempt})."
+            out="$(python3 - "$index" "$downloads" "$SDIST" "$WHEEL" \
+                "$SDIST_SHA256" "$WHEEL_SHA256" <<'PY'
+          import hashlib
+          import http.client
+          import re
+          import sys
+          import urllib.parse
+          import urllib.request
+
+          index_path, out_dir, sdist, wheel = sys.argv[1:5]
+          expected = {sdist: sys.argv[5], wheel: sys.argv[6]}
+          found = {}
+          for href, label in re.findall(
+              r'<a href="([^"]+)"[^>]*>([^<]+)</a>',
+              open(index_path, encoding="utf-8").read(),
+          ):
+              name = urllib.parse.unquote(label.strip())
+              if name in expected:
+                  found[name] = href
+          if set(found) != set(expected):
+              print(
+                  "::error::the simple index lists the expected filenames but "
+                  "links no downloadable URL for: "
+                  + ", ".join(sorted(set(expected) - set(found)))
+              )
+              sys.exit(1)
+          wheel_path = ""
+          for name, href in sorted(found.items()):
+              url, _, fragment = href.partition("#")
+              digest = dict(
+                  part.split("=", 1) for part in fragment.split("&") if "=" in part
+              ).get("sha256", "")
+              if digest and digest != expected[name]:
+                  print(
+                      f"::error::the simple index digest for {name} ({digest}) "
+                      f"differs from the build ({expected[name]}); PyPI is not "
+                      "serving this build's bytes."
+                  )
+                  sys.exit(1)
+              try:
+                  with urllib.request.urlopen(
+                      urllib.request.Request(
+                          url,
+                          headers={
+                              "User-Agent": "urun-livekit-release-verify "
+                              "(urun-sh/urun-livekit)"
+                          },
+                      ),
+                      timeout=60,
+                  ) as response:
+                      data = response.read()
+              except (OSError, http.client.HTTPException) as err:
+                  # IncompleteRead (a truncated download) is an
+                  # HTTPException, not an OSError, and both stay in the
+                  # retry path rather than failing the job.
+                  print(f"::warning::downloading {name} from PyPI failed ({err}); will retry.")
+                  sys.exit(75)
+              got = hashlib.sha256(data).hexdigest()
+              if got != expected[name]:
+                  print(
+                      f"::error::the {name} served by PyPI hashes to {got}, "
+                      f"but the build hashes to {expected[name]}; PyPI is not "
+                      "serving this build's bytes."
+                  )
+                  sys.exit(1)
+              path = f"{out_dir}/{name}"
+              with open(path, "wb") as f:
+                  f.write(data)
+              print(f"Downloaded {name} from PyPI ({len(data)} bytes); sha256 matches the build.")
+              if name == wheel:
+                  wheel_path = path
+          print(f"WHEEL_PATH={wheel_path}")
+          PY
+            )" && status=0 || status=$?
+            echo "$out"
+            if [ "$status" = 0 ]; then
+              wheel_path="$(sed -n 's/^WHEEL_PATH=//p' <<<"$out")"
+              echo "WHEEL_PATH=${wheel_path}" >> "$GITHUB_ENV"
+              exit 0
+            elif [ "$status" = 75 ]; then
+              echo "A download from PyPI failed transiently; retrying in 15s."
+              sleep 15
+              continue
+            else
+              exit "$status"
+            fi
+          done
+          echo "::error::PyPI upload reported success but https://pypi.org/simple/urun-livekit/ never served both v${VERSION} distributions within 15 minutes (last missing:${missing}) — phantom publish."
+          exit 1
+      # The HTML simple index can propagate before the JSON variant uv
+      # resolves against (separate CDN cache entries), so the poll above
+      # passing does not guarantee uv sees the release yet — retry the
+      # resolution itself. The version specifiers normalize PEP 440 pre-release
+      # forms, so the tag literal is safe here.
+      - name: Verify clean-cache resolution
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for attempt in $(seq 1 20); do
+            if UV_CACHE_DIR="$(mktemp -d)" uvx --refresh --from "urun-livekit==${VERSION}" python -c "import urun_livekit; print(urun_livekit.__version__)"; then
+              echo "urun-livekit==${VERSION} resolved from a clean cache (attempt ${attempt})."
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::urun-livekit==${VERSION} never resolved from a clean cache within 10 minutes of the simple index listing it."
+          exit 1
+      - name: Install the published wheel into a clean venv and import it
+        run: |
+          set -euo pipefail
+          CONSUMER="$RUNNER_TEMP/py-consumer"
+          mkdir -p "$CONSUMER"
+          uv venv "$CONSUMER/.venv"
+          # Install the downloaded wheel whose digest already matched the
+          # build, not a fresh resolution: the uvx step above proved PyPI
+          # serves a resolvable version, this proves the served wheel itself
+          # imports.
+          uv pip install --python "$CONSUMER/.venv/bin/python" "$WHEEL_PATH"
+          cd "$CONSUMER"
+          .venv/bin/python -c "import urun_livekit; print(urun_livekit.__version__)"
