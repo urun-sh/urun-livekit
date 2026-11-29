@@ -475,7 +475,11 @@ jobs:
               if release["draft"] or release["prerelease"]:
                   continue
               key = version_key(release["tag_name"])
-              if key is not None and key > ours:
+              # A published final whose tag cannot be ranked also blocks
+              # Latest: the tag may normalize to a higher version in a
+              # spelling this comparator does not implement, and this
+              # release must not promote itself over what it cannot rank.
+              if key is None or key > ours:
                   found = True
                   break
           print("newer" if found else "none")
@@ -542,11 +546,11 @@ jobs:
           # 2.46 on the runner images) has no isLatest field for
           # `gh release view --json`, so the Latest pointer is read from
           # the repository's latest release, which may have moved on since
-          # it was read — a stale pointer name is safe in both directions:
-          # missing a correction here only leaves the pointer where a newer
-          # release put it, and a redundant correction pins this release
-          # without moving the pointer. The pointer can never name a
-          # prerelease, so a prerelease needs no Latest correction.
+          # it was read. A stale name only risks a redundant edit: the
+          # eligibility decision itself is re-made here, and a redundant
+          # correction pins this release without moving the pointer. The
+          # pointer can never name a prerelease, so a prerelease needs no
+          # Latest correction.
           sync_classification() {
             local state="$1" want_pre="$2" latest_tag="$3"
             local edits=()
@@ -561,16 +565,17 @@ jobs:
               if [ "$got_pre" != "false" ]; then
                 edits+=(--prerelease=false)
               fi
-              if [ "$is_latest" != "true" ]; then
-                may_be_latest="$(decide_may_be_latest)" || return 1
-                if [ "$may_be_latest" = "yes" ]; then
+              may_be_latest="$(decide_may_be_latest)" || return 1
+              if [ "$may_be_latest" = "yes" ]; then
+                if [ "$is_latest" != "true" ]; then
                   edits+=(--latest)
-                else
-                  # Pin the release away from Latest explicitly, so an
-                  # out-of-band make_latest or the server's legacy rule
-                  # cannot hand the pointer to an older version.
-                  edits+=(--latest=false)
                 fi
+              else
+                # Pin the release away from Latest explicitly, also when the
+                # pointer still names it: a higher final release must hold
+                # Latest, whether it already took the pointer or published
+                # without claiming it.
+                edits+=(--latest=false)
               fi
             fi
             if [ "${#edits[@]}" -gt 0 ]; then
@@ -607,34 +612,42 @@ jobs:
             # instead of silently creating the tag at another commit and
             # attaching these distributions to a release the tag does not
             # name. A deleted tag must be restored on the built commit
-            # before a retry.
-            build_classify
-            gh release create "v${VERSION}" dist/urun_livekit-* \
+            # before a retry. The release starts as a draft without a
+            # Latest flag and is published through the draft path below,
+            # so the Latest decision reflects the releases that exist at
+            # publish time, after this build's assets are up — not the
+            # releases that existed before the upload.
+            gh release create "v${VERSION}" \
               --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
               --title "v${VERSION}" \
               --generate-notes \
-              "${classify[@]}"
-            exit 0
+              --draft
           fi
-          # A draft left by an interrupted `gh release create`, or a release
-          # missing an asset. Their PyPI digests were verified in publish.
-          # A draft is unpublished: repopulate it wholesale with this build's
-          # bytes before publishing. A published release must never have a
-          # served asset quietly replaced: verify every distribution it
-          # already carries against this build, then upload only the missing
-          # ones — never report success on a draft.
-          is_draft="$(jq -rn --argjson state "$state" '$state.isDraft')"
-          missing=()
-          present=()
-          for f in "$sdist" "$wheel"; do
-            if jq -ern --arg f "$f" --argjson state "$state" \
-                '([$state.assets[].name] | index($f)) != null' >/dev/null; then
-              present+=("$f")
-            else
-              missing+=("$f")
-            fi
-          done
+          # A draft left by an interrupted run — including the fresh draft
+          # created above — or a published release missing an asset. Draft
+          # assets were never served: repopulate the draft wholesale with
+          # this build's bytes before publishing. A published release must
+          # never have a served asset quietly replaced: verify every
+          # distribution it already carries against this build, then upload
+          # only the missing ones — never report success on a draft.
+          if [ -n "$state" ]; then
+            is_draft="$(jq -rn --argjson state "$state" '$state.isDraft')"
+            missing=()
+            present=()
+            for f in "$sdist" "$wheel"; do
+              if jq -ern --arg f "$f" --argjson state "$state" \
+                  '([$state.assets[].name] | index($f)) != null' >/dev/null; then
+                present+=("$f")
+              else
+                missing+=("$f")
+              fi
+            done
+          else
+            is_draft=true
+            missing=("$sdist" "$wheel")
+            present=()
+          fi
           if [ "$is_draft" = "true" ]; then
             echo "Release v${VERSION} is a draft; repopulating it with this build's distributions and publishing it."
             gh release upload "v${VERSION}" dist/urun_livekit-* \
