@@ -32,6 +32,7 @@ import logging
 import math
 import struct
 from collections import deque
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -46,10 +47,15 @@ from livekit.agents import (
     APIStatusError,
     llm,
 )
+from livekit.agents.utils.aio import Chan
 from livekit.agents.voice import io
 
 from urun_livekit import RealtimeModel
-from urun_livekit.realtime import RealtimeSession
+from urun_livekit.realtime import (
+    RealtimeSession,
+    _MessageGeneration,
+    _ResponseGeneration,
+)
 
 SPEECH_THRESHOLD_RMS = 100.0
 """Above this an append counts as speech for the fake server's VAD."""
@@ -992,3 +998,83 @@ async def test_an_event_pulled_for_send_is_replayed_on_the_reconnect(
     finally:
         await session.aclose()
         await model.aclose()
+
+
+class _SessionDouble(SimpleNamespace):
+    """A session shaped like the real one, with its handlers bound to this
+    instance — the transcript events are unit-tested without a socket."""
+
+    def __getattr__(self, name: str):
+        return getattr(RealtimeSession, name).__get__(self, type(self))
+
+
+def _reply_generation() -> tuple[_ResponseGeneration, _MessageGeneration]:
+    generations = _ResponseGeneration(
+        message_ch=Chan(), function_ch=Chan(), messages={}, _created_timestamp=0.0
+    )
+    item = _MessageGeneration(
+        message_id="item_1",
+        text_ch=Chan(),
+        audio_ch=Chan(),
+        modalities=asyncio.get_running_loop().create_future(),
+    )
+    generations.messages["item_1"] = item
+    return generations, item
+
+
+def _feed(session: SimpleNamespace, *events: dict) -> list[str]:
+    for event in events:
+        RealtimeSession._handle_event(session, event)
+    pieces: list[str] = []
+    item = session._current_generation.messages["item_1"]
+    while not item.text_ch.empty():
+        pieces.append(item.text_ch.recv_nowait())
+    return pieces
+
+
+@pytest.mark.asyncio
+async def test_transcript_deltas_stream_the_interim_text_and_the_done_does_not_repeat_it() -> None:
+    """The spoken transcript streams as interim deltas; the `.done` that
+    follows carries the whole text and must not send it a second time."""
+    generations, _item = _reply_generation()
+    session = _SessionDouble(_current_generation=generations, _transcript_delta_items=set())
+
+    pieces = _feed(
+        session,
+        {
+            "type": "response.output_audio_transcript.delta",
+            "item_id": "item_1",
+            "delta": "Platform ",
+        },
+        {
+            "type": "response.output_audio_transcript.delta",
+            "item_id": "item_1",
+            "delta": "seven.",
+        },
+        {
+            "type": "response.output_audio_transcript.done",
+            "item_id": "item_1",
+            "transcript": "Platform seven.",
+        },
+    )
+
+    assert pieces == ["Platform ", "seven."]
+
+
+@pytest.mark.asyncio
+async def test_a_done_only_reply_still_publishes_its_whole_text() -> None:
+    """A server that sends only the final transcript (no deltas) keeps the
+    original behaviour: the `.done` text is the reply's text."""
+    generations, _item = _reply_generation()
+    session = _SessionDouble(_current_generation=generations, _transcript_delta_items=set())
+
+    pieces = _feed(
+        session,
+        {
+            "type": "response.output_audio_transcript.done",
+            "item_id": "item_1",
+            "transcript": "Platform seven.",
+        },
+    )
+
+    assert pieces == ["Platform seven."]

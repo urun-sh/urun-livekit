@@ -23,7 +23,9 @@ WebSocket protocol:
   ``input_audio_buffer.speech_stopped`` arrive around the reply, whose
   events include
   ``response.created`` … ``response.output_audio.delta``,
-  ``response.output_audio_transcript.done``, ``response.done``.
+  ``response.output_audio_transcript.delta`` (the reply's text, streamed as
+  it is spoken), ``response.output_audio_transcript.done``,
+  ``response.done``.
 
 LiveKit adapter capabilities:
 
@@ -248,6 +250,9 @@ class RealtimeSession(llm.RealtimeSession):
 
         self._closing = False
         self._current_generation: _ResponseGeneration | None = None
+        # Item ids whose spoken transcript already streamed as interim deltas:
+        # their `.done` carries the whole text and must not repeat it.
+        self._transcript_delta_items: set[str] = set()
         self._generate_reply_futures: dict[str, asyncio.Future[GenerationCreatedEvent]] = {}
 
         self._main_atask = asyncio.create_task(
@@ -378,6 +383,7 @@ class RealtimeSession(llm.RealtimeSession):
             return
         self._current_generation._close()
         self._current_generation = None
+        self._transcript_delta_items.clear()
         if reason:
             logger.warning(f"in-progress generation discarded due to {reason}")
 
@@ -613,6 +619,8 @@ class RealtimeSession(llm.RealtimeSession):
             self._handle_content_part_added(event)
         elif kind == "response.output_audio.delta":
             self._handle_audio_delta(event)
+        elif kind == "response.output_audio_transcript.delta":
+            self._handle_transcript_delta(event)
         elif kind == "response.output_audio_transcript.done":
             self._handle_transcript_done(event)
         elif kind == "response.output_audio.done":
@@ -709,10 +717,40 @@ class RealtimeSession(llm.RealtimeSession):
                 )
             )
 
+    def _handle_transcript_delta(self, event: dict) -> None:
+        """One interim piece of the reply's spoken transcript.
+
+        The pieces are the reply's text as it is spoken, so a consumer sees
+        what the agent says while it says it. The item's `.done` carries the
+        whole text afterwards and is suppressed for an item that already
+        streamed — the text is out, and a second copy would duplicate it.
+        """
+        if self._current_generation is None:
+            return
+        item_id = event.get("item_id")
+        if not isinstance(item_id, str):
+            return
+        item_generation = self._current_generation.messages.get(item_id)
+        if item_generation is None:
+            return
+        delta = event.get("delta")
+        if not isinstance(delta, str) or not delta:
+            return
+        self._transcript_delta_items.add(item_id)
+        with contextlib.suppress(ChanClosed):
+            item_generation.text_ch.send_nowait(delta)
+
     def _handle_transcript_done(self, event: dict) -> None:
         if self._current_generation is None:
             return
-        item_generation = self._current_generation.messages.get(event.get("item_id"))
+        item_id = event.get("item_id")
+        if not isinstance(item_id, str):
+            return
+        # An item whose text already streamed as interim deltas needs no
+        # second copy of the whole transcript (the consumer assembled it).
+        if item_id in self._transcript_delta_items:
+            return
+        item_generation = self._current_generation.messages.get(item_id)
         if item_generation is None:
             return
         transcript = event.get("transcript") or ""
@@ -743,6 +781,7 @@ class RealtimeSession(llm.RealtimeSession):
                 item_generation.modalities.set_result(["audio", "text"])
         generation._close()
         self._current_generation = None
+        self._transcript_delta_items.clear()
 
         usage = response.get("usage") or {}
         duration = time.time() - created_timestamp
