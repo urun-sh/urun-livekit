@@ -8,10 +8,9 @@ this is the independent check from outside, against the public registries.
 
 Create and push the `v*` tag on the `main` head whose CI is green, with the
 tag version matching `pyproject.toml` exactly (for example `v0.2.0`). The
-tag is the release decision: the tag-driven release workflow publishes to
-PyPI through trusted publishing only once the owner has given the go-ahead
-by having the tag pushed, and the workflow asserts that the released
-commit's `pyproject.toml` version equals the tag.
+tag is the release decision: pushing it is the go-ahead, and the release
+workflow asserts that the tagged commit's `pyproject.toml` version equals
+the tag before it publishes to PyPI through trusted publishing.
 
 The `release tags` ruleset protects `v*` tag creation, update and deletion,
 but its bypass list is not empty: the `urun-sandbox` GitHub App is a bypass
