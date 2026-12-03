@@ -11,9 +11,10 @@ uRun's `voice-agent` endpoint for [LiveKit Agents](https://docs.livekit.io/agent
 
 ## Get started
 
-Run the [native room example](examples/native-room/README.md): a one-file
-uRun voice agent on LiveKit Agents' standard room input and output. You
-need Python 3.12 or 3.13 and the [LiveKit CLI](https://docs.livekit.io/home/cli/cli-setup/) (`lk`).
+Run the [native room example](https://github.com/urun-sh/urun-livekit/blob/main/examples/native-room/README.md):
+a one-file uRun voice agent on LiveKit Agents' standard room input and
+output. You need Python 3.12 or 3.13; the example mints its own room
+tokens, so you do not need the LiveKit CLI.
 
 Install the package with its example extra:
 
@@ -49,25 +50,29 @@ python -m urun_livekit.examples.native_room dev
 ```
 
 When the log shows `registered worker`, the agent is connected and
-waiting for rooms. Create a token and join from
-[LiveKit Meet](https://meet.livekit.io) (Custom tab, server URL
-`ws://localhost:7880`, paste the token):
+waiting for rooms. In a second shell with the same environment, create a
+token:
 
 ```sh
-lk token create \
-  --url ws://localhost:7880 \
-  --api-key devkey \
-  --api-secret secret \
-  --join --room demo --identity you --valid-for 24h
+python -m urun_livekit.examples.native_room token --room demo --identity you
 ```
+
+The command prints only the token on standard output, so you can pipe it
+to your clipboard (for example `| pbcopy`). It signs with
+`LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`, or with the dev server's
+`devkey` and `secret` when they are unset; `--valid-for` sets the lifetime
+(default `24h`). Open [LiveKit Meet](https://meet.livekit.io), choose the
+Custom tab, enter `ws://localhost:7880` as the server URL and paste the
+token.
 
 Allow microphone access and speak, then pause: the endpoint detects the
 turn server-side and the agent's reply plays in the room. No push-to-talk,
 no commit step. Live sessions send participant audio to the configured
 endpoint and may incur charges.
 
-To run the same agent against your local microphone and speakers without
-any LiveKit server, use console mode:
+To run the same agent against your local microphone and speakers, use
+console mode. It needs no LiveKit server and no token, only
+`URUN_API_KEY`:
 
 ```sh
 python -m urun_livekit.examples.native_room console
@@ -100,6 +105,20 @@ STT, LLM and TTS credentials for this path.
 It does not support barge-in or function calling, and it does not send
 `Agent.instructions` or local chat history to the server — the endpoint
 binds its behavior at connect time.
+
+`room_token(room, identity)` returns a LiveKit join token for local
+testing; the example's `token` command uses it:
+
+```python
+from datetime import timedelta
+from urun_livekit import room_token
+
+token = room_token("demo", "you", ttl=timedelta(hours=1))
+```
+
+It signs with the `api_key` and `api_secret` arguments, then
+`LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`, then the dev server's built-in
+`devkey` and `secret`. The token grants joining that one room.
 
 ## Installation
 
