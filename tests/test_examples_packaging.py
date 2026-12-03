@@ -49,12 +49,13 @@ def test_stages_examples_as_package_modules(tmp_path: Path) -> None:
     assert not (staged / "native-room").exists()
     assert (room / "agent.py").read_text(encoding="utf-8") == "ENTRYPOINT = 'agent'\n"
     # __main__.py makes `python -m urun_livekit.examples.native_room` work; it
-    # imports the server from the importable agent module because the job
+    # imports main() from the importable agent module because the job
     # subprocesses must be able to unpickle the entrypoint without re-running
     # __main__ (the forkserver start method does not re-import it for -m runs)
     main = (room / "__main__.py").read_text(encoding="utf-8")
-    assert "from urun_livekit.examples.native_room.agent import server" in main
-    assert "cli.run_app(server)" in main
+    assert "from urun_livekit.examples.native_room.agent import main" in main
+    assert "    main()" in main
+    assert "def " not in main
     assert (room / "README.md").is_file()
 
 

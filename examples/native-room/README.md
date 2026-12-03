@@ -54,7 +54,9 @@ The activation applies to the steps below.
 
   Dev mode starts the server on `ws://localhost:7880` with the API key
   `devkey` and secret `secret`.
-- **The LiveKit CLI** (`lk`) for tokens — install with
+- **Optional: the LiveKit CLI** (`lk`) — the example prints its own room
+  tokens, so you need `lk` only for `lk agent dev` reload and for
+  explicit dispatch in step 4. Install it with
   `brew install livekit-cli` (macOS) or
   `curl -sSL https://get.livekit.io/cli | bash` (Linux).
 
@@ -104,19 +106,24 @@ every new room automatically: the first participant to join a room
 gets the agent. Pick any client that publishes a microphone.
 
 **Browser with microphone selection** — create a token, then join the
-room from [LiveKit Meet](https://meet.livekit.io):
+room from [LiveKit Meet](https://meet.livekit.io). In a second shell with
+the same environment variables as the worker, run:
 
 ```sh
-lk token create \
-  --url ws://localhost:7880 \
-  --api-key devkey \
-  --api-secret secret \
-  --join --room demo --identity you --valid-for 24h
+python -m urun_livekit.examples.native_room token --room demo --identity you
 ```
+
+From a checkout, run `python examples/native-room/agent.py token --room demo
+--identity you` instead. The command prints only the token on standard
+output (pipe it to `pbcopy` or another clipboard tool if you like) and how
+to join on standard error. It signs with `LIVEKIT_API_KEY` and
+`LIVEKIT_API_SECRET`, or with the dev server's `devkey` and `secret` when
+they are unset. `--name` sets the display name and `--valid-for` the
+lifetime (`24h`, `90m` or `3600s` style; default `24h`).
 
 On the machine running the local server, open [LiveKit Meet](https://meet.livekit.io),
 choose the **Custom** tab, enter `ws://localhost:7880` as the server URL,
-and paste the token printed by `lk token create` as the participant token.
+and paste the token as the participant token.
 Allow microphone access. Your
 browser picks the input device — choose your microphone in the
 browser's or the page's device controls. The agent joins the room,
@@ -125,7 +132,7 @@ server commits the turn and sends the reply.
 
 **Terminal, without a browser** — `console` mode runs the agent
 against your local microphone and speakers directly, with no LiveKit
-server at all. With the `examples` extra installed, run:
+server and no token. With the `examples` extra installed, run:
 
 ```sh
 python -m urun_livekit.examples.native_room console
@@ -142,8 +149,8 @@ input, so typed text is never sent to the endpoint.
 **Dispatching explicitly** — automatic dispatch suits a 1:1 example;
 named agents are dispatched only when something asks for them. Change
 the decorator to `@server.rtc_session(agent_name="urun-voice")`,
-restart the worker, then either add `--agent urun-voice` to the
-`lk token create` command above, or dispatch to an existing room:
+restart the worker, join the room as above, then dispatch the agent to
+it. This step needs the LiveKit CLI (`lk`, see step 2):
 
 ```sh
 lk dispatch create \

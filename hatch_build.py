@@ -14,14 +14,14 @@ every build, building from an sdist works the same way: the sdist contains
 
 Directory names with hyphens, like ``native-room``, are not valid Python
 package names, so each example is staged under its underscored name and gets
-generated ``__init__.py`` files. An example whose ``agent.py`` defines an
-``AgentServer`` also gets a generated ``__main__.py`` that imports and runs
-that server, so ``python -m urun_livekit.examples.<name>`` works while the
-original file stays runnable as a script from the repository.
+generated ``__init__.py`` files. An example with an ``agent.py`` also gets a
+generated ``__main__.py`` that imports and calls the ``main()`` function
+defined in ``agent.py``, so ``python -m urun_livekit.examples.<name>`` works
+while the original file stays runnable as a script from the repository.
 
-The generated ``__main__.py`` must stay thin and import the entrypoint from
-``agent`` rather than define it: LiveKit Agents runs each job in a
-multiprocessing subprocess, and on Linux the forkserver start method only
+The generated ``__main__.py`` must stay thin and import ``main()`` from
+``agent`` rather than define anything itself: LiveKit Agents runs each job in
+a multiprocessing subprocess, and on Linux the forkserver start method only
 re-imports ``__main__`` for script runs (``python agent.py``), not for
 ``python -m`` runs. An entrypoint defined in the importable ``agent`` module
 unpickles there; one defined in ``__main__`` does not.
@@ -69,16 +69,15 @@ def stage_examples(repo_root: Path) -> Path:
         )
         agent = target / AGENT_ENTRYPOINT
         if agent.exists():
-            # Thin runner: the entrypoint stays in the importable agent module
-            # so job subprocesses can unpickle it under any start method.
+            # Thin runner: main() and the entrypoint stay in the importable
+            # agent module so job subprocesses can unpickle the entrypoint
+            # under any start method.
             package = f"urun_livekit.examples.{_package_name(example_dir)}.agent"
             (target / "__main__.py").write_text(
-                "from livekit.agents import cli\n"
-                "\n"
-                f"from {package} import server\n"
+                f"from {package} import main\n"
                 "\n"
                 'if __name__ == "__main__":\n'
-                "    cli.run_app(server)\n",
+                "    main()\n",
                 encoding="utf-8",
             )
     return dest
