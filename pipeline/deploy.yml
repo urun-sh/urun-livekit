@@ -1,0 +1,29 @@
+# Pipeline manifest (schema v1): bot-editable. The frozen workflows in
+# .github/workflows only read it. Design: factory docs/delivery/DELIVERY-FLOW.md.
+# Retired: ci.yml (lanes below) and release.yaml (the v* tag entry: the gate
+# moved to ci/release-gate.sh, the PyPI upload to the frozen tag.yml).
+version: 1
+
+checks:
+  lanes:
+    - name: test (3.12)
+      setup: [uv]
+      env: {UV_PYTHON: "3.12"}
+      run: &test |
+        uv venv --clear .venv
+        uv pip install --python .venv/bin/python -e ".[dev]"
+        .venv/bin/ruff check src tests
+        .venv/bin/python -m pytest tests/ -v
+    - name: test (3.13)
+      setup: [uv]
+      env: {UV_PYTHON: "3.13"}
+      run: *test
+
+tags:
+  - pattern: "v*"
+    publish: [pypi]
+    environment: pypi
+    lanes:
+      - name: release gate
+        setup: [uv]
+        run: ci/release-gate.sh
