@@ -104,9 +104,16 @@ STT, LLM and TTS credentials for this path.
 `RealtimeModel` sends the agent's instructions and function tools to the
 server in a `session.update`, and runs the server's function calls through
 LiveKit's tool runner: each output goes back to the server, which speaks
-the result in its own next reply. An agent with no instructions and no
-tools sends no `session.update` and keeps the endpoint's default
-behavior. `tool_choice` is sent only as `auto` or `none`.
+the result in its own next reply. The `session.update` also asks for
+spoken output only (`output_modalities: ["audio"]`). An agent with no
+instructions and no tools sends no `session.update` and keeps the
+endpoint's default behavior. `tool_choice` is sent only as `auto` or
+`none`.
+
+The server may queue a new session before it listens, and caller audio
+sent before then is not heard. `RealtimeSession.wait_until_ready()`
+returns once the server has started the session and applied its
+configuration; an agent reaches it as `agent.realtime_llm_session`.
 
 `RealtimeModel` returns assistant transcripts, each reply's text once, and
 the server's transcript of each caller turn as a final user transcript.

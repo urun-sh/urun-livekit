@@ -10,7 +10,7 @@ that accepts microphone audio and streams a scripted reply:
 - ``wss://…/v1/realtime?model=voice-agent`` with bearer auth at upgrade
   time (wrong key → 401, wrong model → 404, both before the upgrade);
 - ``session.queued`` → ``session.created`` + ``conversation.created`` on
-  connect;
+  connect, and ``session.updated`` for each ``session.update``;
 - continuous ``input_audio_buffer.append`` from the client, silence
   included, and no client-side commit — the server's VAD owns the turn;
 - the server replies with ``response.created`` →
@@ -224,6 +224,9 @@ class FakeVoiceHub:
             event = json.loads(msg.data)
             self.wire.append(event)
             self.wire_by_conn.setdefault(conn_index, []).append(event)
+            if event.get("type") == "session.update":
+                await ws.send_str(json.dumps({"type": "session.updated", "session": {}}))
+                continue
             item = event.get("item") or {}
             if (
                 event.get("type") == "conversation.item.create"
@@ -681,7 +684,11 @@ async def test_native_turn_and_closure(hub: FakeVoiceHub) -> None:
     # appends: no client-side commit or clear — the server's VAD owns the turn
     assert hub.wire[0] == {
         "type": "session.update",
-        "session": {"type": "realtime", "instructions": INSTRUCTIONS},
+        "session": {
+            "type": "realtime",
+            "instructions": INSTRUCTIONS,
+            "output_modalities": ["audio"],
+        },
     }, hub.wire[0]
     kinds = {event.get("type") for event in hub.wire[1:]}
     assert kinds == {"input_audio_buffer.append"}, kinds
@@ -794,7 +801,11 @@ async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceH
         session.push_audio(silence)
         await asyncio.sleep(0.05)
 
-        configured = {"type": "realtime", "instructions": INSTRUCTIONS}
+        configured = {
+            "type": "realtime",
+            "instructions": INSTRUCTIONS,
+            "output_modalities": ["audio"],
+        }
         assert hub.wire == [
             {"type": "session.update", "session": {**configured, "tool_choice": "auto"}},
             {"type": "session.update", "session": configured},
@@ -934,7 +945,11 @@ async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub
     for conn_index in range(3):
         assert hub.wire_by_conn[conn_index][0] == {
             "type": "session.update",
-            "session": {"type": "realtime", "instructions": INSTRUCTIONS},
+            "session": {
+                "type": "realtime",
+                "instructions": INSTRUCTIONS,
+                "output_modalities": ["audio"],
+            },
         }, (conn_index, hub.wire_by_conn[conn_index][:2])
     assert [error.recoverable for error in rec.errors] == [True, True], rec.errors
     # the turn still completed end to end after the recovery
@@ -1300,3 +1315,28 @@ async def test_the_reply_text_streamed_twice_by_the_server_is_published_once() -
     )
 
     assert "".join(pieces) == "Platform seven."
+
+
+@pytest.mark.asyncio
+async def test_a_configured_session_is_ready_on_session_updated_not_session_created() -> None:
+    """The server may queue a new session before it listens: a configured
+    session is ready on the server's session.updated, an unconfigured one on
+    its session.created."""
+
+    def _session(instructions: str | None) -> _SessionDouble:
+        return _SessionDouble(
+            _ready=asyncio.Event(),
+            _instructions=instructions,
+            _tools=llm.ToolContext.empty(),
+            _tool_choice=None,
+        )
+
+    configured, bare = _session(INSTRUCTIONS), _session(None)
+    for session in (configured, bare):
+        RealtimeSession._handle_event(session, {"type": "session.queued"})
+        RealtimeSession._handle_event(session, {"type": "session.created", "session": {}})
+    assert bare._ready.is_set()
+    assert not configured._ready.is_set()
+
+    RealtimeSession._handle_event(configured, {"type": "session.updated", "session": {}})
+    await asyncio.wait_for(configured.wait_until_ready(), timeout=1)

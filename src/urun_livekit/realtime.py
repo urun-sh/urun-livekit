@@ -16,7 +16,8 @@ WebSocket protocol:
   time — the session's model is bound on the connect URL, so no
   ``session.update`` names a model;
 - ``session.update`` carrying the agent's ``instructions``, its function
-  ``tools`` and ``tool_choice``, sent when the agent configures the session
+  ``tools``, ``tool_choice`` and ``output_modalities: ["audio"]`` (the
+  agent's replies are spoken), sent when the agent configures the session
   and again first thing on every reconnect. A session with no instructions
   and no tools sends none and keeps the endpoint's default behavior;
 - continuous ``input_audio_buffer.append`` of 24 kHz mono PCM16, silence
@@ -263,7 +264,11 @@ class RealtimeSession(llm.RealtimeSession):
     Events emitted for the ``AgentSession``: ``generation_created`` for
     every server reply, ``input_speech_started`` / ``input_speech_stopped``
     when the server reports them (the deployed wire sends only the stop),
+    ``input_audio_transcription_completed`` for each caller turn,
     ``metrics_collected`` per reply, and ``error`` when the wire fails.
+
+    The server may queue a new session before it starts listening;
+    ``wait_until_ready()`` returns once it listens.
     """
 
     def __init__(
@@ -282,6 +287,8 @@ class RealtimeSession(llm.RealtimeSession):
         self._open_calls: set[str] = set()
         # a reconnect replays the session configuration before anything else
         self._connections = 0
+        # set once the server listens on the current connection
+        self._ready = asyncio.Event()
 
         self._msg_ch: Chan[dict] = Chan()
         # the event the send task pulled off the channel but has not sent yet —
@@ -314,6 +321,14 @@ class RealtimeSession(llm.RealtimeSession):
     @property
     def tools(self) -> llm.ToolContext:
         return self._tools
+
+    async def wait_until_ready(self) -> None:
+        """Return once the server has started this session and applied its
+        configuration: its ``session.updated``, or its ``session.created``
+        when there was nothing to configure. The server may queue a new
+        session first, and caller audio sent before then is not heard. A
+        reconnect waits again."""
+        await self._ready.wait()
 
     # -- context sync --------------------------------------------------------
 
@@ -378,6 +393,7 @@ class RealtimeSession(llm.RealtimeSession):
             return None
         if isinstance(self._tool_choice, str) and self._tool_choice in _TOOL_CHOICES:
             session["tool_choice"] = self._tool_choice
+        session["output_modalities"] = ["audio"]
         return {"type": "session.update", "session": {"type": "realtime", **session}}
 
     def _send_session_update(self) -> None:
@@ -515,6 +531,7 @@ class RealtimeSession(llm.RealtimeSession):
 
         while work_pending():
             try:
+                self._ready.clear()  # each connection is a new server session
                 ws_conn = await self._create_ws_conn()
                 await self._run_ws(ws_conn, on_send_progress)
             except APIError as e:
@@ -707,8 +724,13 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _handle_event(self, event: dict) -> None:
         kind = event.get("type")
-        if kind == "session.queued" or kind == "session.created" or kind == "conversation.created":
+        if kind == "session.queued" or kind == "conversation.created":
             logger.debug(f"uRun realtime voice session event: {kind}")
+        elif kind == "session.created":
+            if self._session_update_event() is None:
+                self._ready.set()
+        elif kind == "session.updated":
+            self._ready.set()
         elif kind == "input_audio_buffer.speech_started":
             # not seen on the deployed wire; honored when a server sends it
             self.emit("input_speech_started", InputSpeechStartedEvent())
