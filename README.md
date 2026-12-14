@@ -101,10 +101,16 @@ receives continuous audio; the server detects turns and sends spoken
 replies. The example disables automatic redial. You do not need separate
 STT, LLM and TTS credentials for this path.
 
+`RealtimeModel` sends the agent's instructions and function tools to the
+server in a `session.update`, and runs the server's function calls through
+LiveKit's tool runner: each output goes back to the server, which speaks
+the result in its own next reply. An agent with no instructions and no
+tools sends no `session.update` and keeps the endpoint's default
+behavior. `tool_choice` is sent only as `auto` or `none`.
+
 `RealtimeModel` returns assistant transcripts, but not user transcripts.
-It does not support barge-in or function calling, and it does not send
-`Agent.instructions` or local chat history to the server — the endpoint
-binds its behavior at connect time.
+It does not support barge-in, and it does not send local chat history to
+the server — the server keeps its own conversation.
 
 `room_token(room, identity)` returns a LiveKit join token for local
 testing; the example's `token` command uses it:

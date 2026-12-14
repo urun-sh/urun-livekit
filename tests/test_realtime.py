@@ -48,8 +48,8 @@ from livekit.agents import (
     APIConnectionError,
     APIConnectOptions,
     APIStatusError,
-    llm,
     function_tool,
+    llm,
 )
 from livekit.agents.utils.aio import Chan
 from livekit.agents.voice import io
