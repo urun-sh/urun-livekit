@@ -13,9 +13,12 @@ speech, commits the turn and streams the spoken reply back.
 WebSocket protocol:
 
 - ``wss://<base>/v1/realtime?model=voice-agent``, bearer auth at upgrade
-  time — the session's model is bound on the connect URL, so the adapter
-  sends no ``session.update`` (the transcription contract refuses one that
-  names a model, and this session needs no configuration at all);
+  time — the session's model is bound on the connect URL, so no
+  ``session.update`` names a model;
+- ``session.update`` carrying the agent's ``instructions``, its function
+  ``tools`` and ``tool_choice``, sent when the agent configures the session
+  and again first thing on every reconnect. A session with no instructions
+  and no tools sends none and keeps the endpoint's default behavior;
 - continuous ``input_audio_buffer.append`` of 24 kHz mono PCM16, silence
   included — the server runs its own VAD and never asks the client to
   commit or clear;
@@ -25,7 +28,11 @@ WebSocket protocol:
   ``response.created`` … ``response.output_audio.delta``,
   ``response.output_audio_transcript.delta`` (the reply's text, streamed as
   it is spoken), ``response.output_audio_transcript.done``,
-  ``response.done``.
+  ``response.done``;
+- function calls: a response ends with a ``function_call`` output item;
+  the client answers with ``conversation.item.create`` carrying a
+  ``function_call_output``, and the server speaks the result in its own
+  next response (no ``response.create``).
 
 LiveKit adapter capabilities:
 
@@ -37,11 +44,13 @@ LiveKit adapter capabilities:
   does not add user transcripts to the session's chat history.
 - **No interruption**: ``interrupt()`` does not cancel the reply and
   ``message_truncation=False``.
-- **No function calling**: the adapter does not dispatch tool calls;
-  ``auto_tool_reply_generation=False`` and ``manual_function_calls=False``.
-- **No mid-session context sync**: the server owns the conversation and
-  binds its behavior at connect time; ``update_instructions``,
-  ``update_chat_ctx`` and ``update_tools`` store locally and send nothing.
+- **Function calling**: server function calls reach LiveKit's tool
+  runner and their outputs go back to the server, which continues the
+  turn itself (``auto_tool_reply_generation=True``).
+- **Instructions and tools sync**: ``update_instructions`` and
+  ``update_tools`` send a ``session.update``; ``update_chat_ctx`` sends
+  only the outputs of the server's open function calls — the server owns
+  the rest of the conversation.
 """
 
 from __future__ import annotations
@@ -117,6 +126,30 @@ def _realtime_url(base_url: str, model: str) -> str:
     return urlunparse((scheme, parsed.netloc, path, "", query, ""))
 
 
+_TOOL_CHOICES = ("auto", "none")
+"""The ``tool_choice`` values the voice agent honors; it runs its own turns,
+so there is no forcing a call, and other choices are not sent."""
+
+
+def _tool_schemas(tools: list[llm.Tool]) -> list[dict]:
+    """The session's function tools in the realtime ``tools`` shape."""
+    schemas: list[dict] = []
+    for tool in tools:
+        if isinstance(tool, llm.FunctionTool):
+            schemas.append(llm.utils.build_legacy_openai_schema(tool, internally_tagged=True))
+        elif isinstance(tool, llm.RawFunctionTool):
+            schema = dict(tool.info.raw_schema)
+            schema.pop("meta", None)
+            schema["type"] = "function"
+            schemas.append(schema)
+        else:
+            logger.warning(
+                "dropping a tool the uRun voice wire cannot carry: only function tools are sent",
+                extra={"tool": type(tool).__name__},
+            )
+    return schemas
+
+
 @dataclass
 class _RealtimeOptions:
     model: str
@@ -177,9 +210,13 @@ class RealtimeModel(llm.RealtimeModel):
                 message_truncation=False,
                 turn_detection=True,
                 user_transcription=False,
-                auto_tool_reply_generation=False,
+                # the server speaks a function's result itself once it has
+                # the output; the client never sends response.create for it
+                auto_tool_reply_generation=True,
                 audio_output=True,
                 manual_function_calls=False,
+                mutable_instructions=True,
+                mutable_tools=True,
             )
         )
         api_key = api_key or os.environ.get("URUN_API_KEY")
@@ -236,6 +273,10 @@ class RealtimeSession(llm.RealtimeSession):
         self._tools = llm.ToolContext.empty()
         self._tool_choice: llm.ToolChoice | None = None
         self._instructions: str | None = None
+        # call ids of server function calls whose output has not been sent
+        self._open_calls: set[str] = set()
+        # a reconnect replays the session configuration before anything else
+        self._connections = 0
 
         self._msg_ch: Chan[dict] = Chan()
         # the event the send task pulled off the channel but has not sent yet —
@@ -269,20 +310,75 @@ class RealtimeSession(llm.RealtimeSession):
     def tools(self) -> llm.ToolContext:
         return self._tools
 
-    # -- context sync (stored locally; the server binds its own) ------------
+    # -- context sync --------------------------------------------------------
+
+    async def _update_session(
+        self,
+        *,
+        instructions: NotGivenOr[str] = NOT_GIVEN,
+        chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
+        tools: NotGivenOr[list[llm.Tool]] = NOT_GIVEN,
+    ) -> None:
+        # the agent's start configures instructions and tools together: one
+        # session.update carries both
+        if utils.is_given(instructions):
+            self._instructions = instructions
+        if utils.is_given(tools):
+            self._tools = llm.ToolContext(tools)
+        if utils.is_given(chat_ctx):
+            await self.update_chat_ctx(chat_ctx)
+        self._send_session_update()
 
     async def update_instructions(self, instructions: str) -> None:
         self._instructions = instructions
+        self._send_session_update()
 
     async def update_chat_ctx(self, chat_ctx: llm.ChatContext) -> None:
+        # the server keeps its own conversation; the only items it needs from
+        # the client are the outputs of the function calls it made
+        for item in chat_ctx.items:
+            if item.type == "function_call_output" and item.call_id in self._open_calls:
+                self._open_calls.discard(item.call_id)
+                self.send_event(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": item.call_id,
+                            "output": item.output,
+                        },
+                    }
+                )
         self._chat_ctx = chat_ctx.copy()
 
     async def update_tools(self, tools: list[llm.Tool]) -> None:
         self._tools = llm.ToolContext(tools)
+        self._send_session_update()
 
     def update_options(self, *, tool_choice: NotGivenOr[llm.ToolChoice | None] = NOT_GIVEN) -> None:
-        if utils.is_given(tool_choice):
+        if utils.is_given(tool_choice) and tool_choice != self._tool_choice:
             self._tool_choice = tool_choice
+            self._send_session_update()
+
+    def _session_update_event(self) -> dict | None:
+        """The session's configuration as one ``session.update``, or ``None``
+        when there is nothing to configure (the endpoint's defaults hold)."""
+        session: dict = {}
+        if self._instructions:
+            session["instructions"] = self._instructions
+        tools = _tool_schemas(self._tools.flatten())
+        if tools:
+            session["tools"] = tools
+        if not session:
+            return None
+        if isinstance(self._tool_choice, str) and self._tool_choice in _TOOL_CHOICES:
+            session["tool_choice"] = self._tool_choice
+        return {"type": "session.update", "session": {"type": "realtime", **session}}
+
+    def _send_session_update(self) -> None:
+        event = self._session_update_event()
+        if event is not None:
+            self.send_event(event)
 
     # -- audio in -----------------------------------------------------------
 
@@ -503,6 +599,15 @@ class RealtimeSession(llm.RealtimeSession):
                 self._pending_send = None
                 on_send_progress()
 
+            if self._connections > 0:
+                # a reconnect opens a fresh server session: configure it
+                # before anything else reaches it. Sent unparked — the parked
+                # event below still needs its own replay.
+                if (update := self._session_update_event()) is not None:
+                    await self._send_ws_event(ws_conn, update)
+                # calls made on the lost session cannot be answered on this one
+                self._open_calls.clear()
+            self._connections += 1
             if self._pending_send is not None:
                 # a previous connection died with an event mid-send
                 await _send_one(self._pending_send)
@@ -627,7 +732,18 @@ class RealtimeSession(llm.RealtimeSession):
             pass
         elif kind == "response.content_part.done" or kind == "conversation.item.added":
             pass  # the server owns its conversation; the reply streams below
-        elif kind == "response.output_item.done" or kind == "conversation.item.done":
+        elif (
+            kind == "response.function_call_arguments.delta"
+            or kind == "response.function_call_arguments.done"
+        ):
+            pass  # the call is dispatched whole from its response.output_item.done
+        elif kind == "response.output_item.done":
+            item = event.get("item") or {}
+            if item.get("type") == "function_call":
+                self._handle_function_call(item)
+            else:
+                self._handle_item_done(event)
+        elif kind == "conversation.item.done":
             self._handle_item_done(event)
         elif kind == "response.done":
             self._handle_response_done(event)
@@ -768,6 +884,35 @@ class RealtimeSession(llm.RealtimeSession):
         item_generation.audio_ch.close()
         if not item_generation.modalities.done():
             item_generation.modalities.set_result(["audio", "text"])
+
+    def _handle_function_call(self, item: dict) -> None:
+        """A completed server function call, handed to LiveKit's tool runner.
+
+        The runner's output comes back through ``update_chat_ctx``, which
+        sends it to the server; the server then speaks the result itself.
+        """
+        call_id = item.get("call_id")
+        name = item.get("name")
+        if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
+            logger.warning("dropping a uRun function call with no call_id or name")
+            return
+        if self._current_generation is None:
+            logger.warning(
+                "dropping a uRun function call that arrived outside a response",
+                extra={"function": name},
+            )
+            return
+        arguments = item.get("arguments")
+        self._open_calls.add(call_id)
+        with contextlib.suppress(ChanClosed):
+            self._current_generation.function_ch.send_nowait(
+                llm.FunctionCall(
+                    id=item.get("id") or call_id,
+                    call_id=call_id,
+                    name=name,
+                    arguments=arguments if isinstance(arguments, str) and arguments else "{}",
+                )
+            )
 
     def _handle_response_done(self, event: dict) -> None:
         if self._current_generation is None:

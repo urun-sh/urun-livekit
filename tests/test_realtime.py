@@ -17,7 +17,10 @@ that accepts microphone audio and streams a scripted reply:
   ``response.output_audio.delta`` … → ``response.output_audio_transcript.done``
   → ``response.done`` (status ``completed``), with
   ``input_audio_buffer.committed`` and ``speech_stopped`` arriving around
-  the reply and never a ``speech_started``.
+  the reply and never a ``speech_started``;
+- a function-call turn ends its response with a ``function_call`` output
+  item, waits for the client's ``function_call_output`` and then speaks
+  its reply in a new server-initiated response.
 
 The tests check the audio delivered to the session's output, the transcript
 in its history, and closure of the WebSocket and generation streams.
@@ -46,6 +49,7 @@ from livekit.agents import (
     APIConnectOptions,
     APIStatusError,
     llm,
+    function_tool,
 )
 from livekit.agents.utils.aio import Chan
 from livekit.agents.voice import io
@@ -125,8 +129,11 @@ class FakeVoiceHub:
         )
         self.upgrades: list[dict] = []
         self.wire: list[dict] = []
+        self.wire_by_conn: dict[int, list[dict]] = {}
+        """Client events per connection index, in arrival order."""
         self.appended: list[bytes] = []
         self.replies: list[str] = []
+        self.function_calls: list[dict] = []
         self.ws_closed = False
         self.conn_closed: dict[int, bool] = {}
         """Handler finished for connection index — its socket is done."""
@@ -208,11 +215,25 @@ class FakeVoiceHub:
             self.conn_closed[conn_index] = True
             return ws
 
+        awaiting_output: tuple[str, dict] | None = None
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 break
             event = json.loads(msg.data)
             self.wire.append(event)
+            self.wire_by_conn.setdefault(conn_index, []).append(event)
+            item = event.get("item") or {}
+            if (
+                event.get("type") == "conversation.item.create"
+                and item.get("type") == "function_call_output"
+                and awaiting_output is not None
+                and item.get("call_id") == awaiting_output[0]
+            ):
+                # the engine continues its own turn with the result
+                turn = awaiting_output[1]
+                awaiting_output = None
+                await self._fire_turn(ws, {**turn, "function_call": None})
+                continue
             if event.get("type") != "input_audio_buffer.append":
                 continue
             chunk = base64.b64decode(event["audio"])
@@ -232,10 +253,79 @@ class FakeVoiceHub:
                 if silence_chunks >= TRAILING_SILENCE_CHUNKS:
                     speaking = False
                     silence_chunks = 0
-                    await self._fire_turn(ws, turns.popleft())
+                    turn = turns.popleft()
+                    if turn.get("function_call"):
+                        awaiting_output = (await self._fire_function_call(ws, turn), turn)
+                    else:
+                        await self._fire_turn(ws, turn)
         self.ws_closed = True
         self.conn_closed[conn_index] = True
         return ws
+
+    async def _fire_function_call(self, ws: web.WebSocketResponse, turn: dict) -> str:
+        """A response that ends with one function call; returns its call id."""
+        call = turn["function_call"]
+        index = len(self.function_calls) + 1
+        rid, call_id = f"resp_call_{index}", f"call_{index}"
+        self.function_calls.append(call)
+        item = {
+            "id": call_id,
+            "object": "realtime.item",
+            "type": "function_call",
+            "call_id": call_id,
+            "name": call["name"],
+        }
+
+        async def _send(event: dict) -> None:
+            await ws.send_str(json.dumps(event))
+
+        await _send({"type": "response.created", "response": {"id": rid, "status": "in_progress"}})
+        await _send(
+            {
+                "type": "response.output_item.added",
+                "response_id": rid,
+                "output_index": 0,
+                "item": {**item, "arguments": "", "status": "in_progress"},
+            }
+        )
+        await _send({"type": "input_audio_buffer.committed", "item_id": f"item_call_{index}_user"})
+        await _send({"type": "input_audio_buffer.speech_stopped"})
+        await _send(
+            {
+                "type": "response.function_call_arguments.delta",
+                "response_id": rid,
+                "item_id": call_id,
+                "call_id": call_id,
+                "delta": call["arguments"],
+            }
+        )
+        await _send(
+            {
+                "type": "response.function_call_arguments.done",
+                "response_id": rid,
+                "item_id": call_id,
+                "call_id": call_id,
+                "name": call["name"],
+                "arguments": call["arguments"],
+            }
+        )
+        done_item = {**item, "arguments": call["arguments"], "status": "completed"}
+        await _send(
+            {
+                "type": "response.output_item.done",
+                "response_id": rid,
+                "output_index": 0,
+                "item": done_item,
+            }
+        )
+        await _send({"type": "conversation.item.done", "item": done_item})
+        await _send(
+            {
+                "type": "response.done",
+                "response": {"id": rid, "status": "completed", "output": [done_item]},
+            }
+        )
+        return call_id
 
     async def _fire_turn(self, ws: web.WebSocketResponse, turn: dict) -> None:
         """Stream the events for one spoken reply."""
@@ -570,9 +660,14 @@ async def test_native_turn_and_closure(hub: FakeVoiceHub) -> None:
         }
     ], hub.upgrades
 
-    # -- the client sent only continuous appends: no session.update, no
-    # client-side commit or clear — the server's VAD owns the turn
-    kinds = {event.get("type") for event in hub.wire}
+    # -- the agent's instructions went out once, first, in a session.update
+    # that names no model (the URL bound it); after that only continuous
+    # appends: no client-side commit or clear — the server's VAD owns the turn
+    assert hub.wire[0] == {
+        "type": "session.update",
+        "session": {"type": "realtime", "instructions": INSTRUCTIONS},
+    }, hub.wire[0]
+    kinds = {event.get("type") for event in hub.wire[1:]}
     assert kinds == {"input_audio_buffer.append"}, kinds
 
     # -- the append is continuous and includes silence: lead-in and trailing
@@ -640,16 +735,18 @@ async def test_upgrade_refusal_surfaces_loudly(hub: FakeVoiceHub, what: str) -> 
 
 
 @pytest.mark.asyncio
-async def test_unsupported_features_are_explicit_and_inert(hub: FakeVoiceHub) -> None:
-    """The capabilities the wire does not support are declared, and the
-    corresponding calls store locally or no-op without touching the wire."""
+async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceHub) -> None:
+    """Instructions and tools go out as a session.update, nothing at all
+    while there is nothing to configure; chat history, interruption,
+    truncation and commit never touch the wire."""
     model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
 
     caps = model.capabilities
     assert caps.turn_detection and caps.audio_output
+    assert caps.auto_tool_reply_generation
+    assert caps.mutable_instructions and caps.mutable_tools
     assert not caps.user_transcription
     assert not caps.message_truncation
-    assert not caps.auto_tool_reply_generation
     assert not caps.manual_function_calls
     assert not caps.can_disable_turn_detection
 
@@ -661,12 +758,15 @@ async def test_unsupported_features_are_explicit_and_inert(hub: FakeVoiceHub) ->
             await asyncio.sleep(0.01)
         assert hub.upgrades, "the session never connected"
 
-        # context sync stores locally and sends nothing
-        await session.update_instructions(INSTRUCTIONS)
-        await session.update_chat_ctx(llm.ChatContext())
+        # nothing to configure yet: the endpoint's defaults hold, nothing sent
+        await session.update_chat_ctx(llm.ChatContext.empty())
         await session.update_tools([])
-        session.update_options(tool_choice=None)
-        assert session._instructions == INSTRUCTIONS  # noqa: SLF001 (harness introspection)
+        await session.update_instructions("")
+        session.update_options(tool_choice="auto")
+        # the instructions configure the session, with the stored tool_choice
+        await session.update_instructions(INSTRUCTIONS)
+        # a choice the voice agent cannot honor is not sent
+        session.update_options(tool_choice="required")
 
         # interruption, truncation and commit are inert no-ops
         session.interrupt()
@@ -678,12 +778,83 @@ async def test_unsupported_features_are_explicit_and_inert(hub: FakeVoiceHub) ->
         session.push_audio(silence)
         await asyncio.sleep(0.05)
 
-        kinds = [event.get("type") for event in hub.wire]
-        assert kinds == ["input_audio_buffer.append"], kinds
+        configured = {"type": "realtime", "instructions": INSTRUCTIONS}
+        assert hub.wire == [
+            {"type": "session.update", "session": {**configured, "tool_choice": "auto"}},
+            {"type": "session.update", "session": configured},
+            {"type": "input_audio_buffer.append", "audio": hub.wire[-1].get("audio")},
+        ], hub.wire
     finally:
         await session.aclose()
         await model.aclose()
     assert hub.ws_closed
+
+
+@pytest.mark.asyncio
+async def test_function_call_round_trip(hub: FakeVoiceHub) -> None:
+    """The agent's instructions and tools configure the session; a server
+    function call runs the agent's tool, its output goes back as a
+    function_call_output, and the server's own follow-up reply is spoken —
+    with no response.create from the client."""
+    hub.turns = [
+        {
+            "speech_seconds": 1.0,
+            "function_call": {"name": "get_weather", "arguments": '{"city": "Vienna"}'},
+            "transcript": "It is sunny in Vienna.",
+            "reply_seconds": 0.5,
+        }
+    ]
+    calls: list[str] = []
+
+    @function_tool
+    async def get_weather(city: str) -> str:
+        """Look up the current weather for a city.
+
+        Args:
+            city: The city name.
+        """
+        calls.append(city)
+        return f"Sunny in {city}"
+
+    model = RealtimeModel(api_key="test-urun-key", base_url=hub.v1_url)
+    mic = QueuedAudioInput()
+    sink = CapturingSink()
+    session = AgentSession(llm=model)
+    session.input.audio = mic
+    session.output.audio = sink
+    rec = Recorder(session)
+
+    await session.start(agent=Agent(instructions=INSTRUCTIONS, tools=[get_weather]))
+    await _feed_turn(mic, speech_seconds=1.0, lead_silence=0.3, tail_silence=0.6)
+    await rec.wait("assistant_items", 1, timeout=30.0)
+    await rec.wait("playouts", 1, timeout=30.0)
+
+    mic.end()
+    await session.aclose()
+    await model.aclose()
+
+    # -- one session.update, first, carrying the instructions and the tool
+    first = hub.wire[0]
+    assert first["type"] == "session.update", first
+    assert "model" not in first["session"]
+    assert first["session"]["instructions"] == INSTRUCTIONS
+    (tool,) = first["session"]["tools"]
+    assert tool["type"] == "function" and tool["name"] == "get_weather", tool
+    assert tool["parameters"]["properties"]["city"]["type"] == "string", tool
+    assert [e["type"] for e in hub.wire].count("session.update") == 1, hub.wire
+
+    # -- the tool ran once with the server's arguments; its output went back
+    assert calls == ["Vienna"], calls
+    outputs = [e for e in hub.wire if e["type"] == "conversation.item.create"]
+    output = {"type": "function_call_output", "call_id": "call_1", "output": "Sunny in Vienna"}
+    assert outputs == [{"type": "conversation.item.create", "item": output}], outputs
+    assert not any(e["type"] == "response.create" for e in hub.wire), hub.wire
+
+    # -- the server's follow-up reply reached the history and the speaker
+    assert hub.replies == ["It is sunny in Vienna."], hub.replies
+    assert rec.assistant_items == ["It is sunny in Vienna."], rec.assistant_items
+    assert sink.segments and sink.segments[-1].startswith(_reply_pcm(0.5))
+    assert rec.errors == [], rec.errors
 
 
 # -- failure handling: drops, malformed frames, generation closure ----------
@@ -743,6 +914,12 @@ async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub
 
     # two drops, each retried with a fresh budget; the third connection serves
     assert len(hub.upgrades) == 3, [u["model"] for u in hub.upgrades]
+    # every connection is a fresh server session: each starts configured
+    for conn_index in range(3):
+        assert hub.wire_by_conn[conn_index][0] == {
+            "type": "session.update",
+            "session": {"type": "realtime", "instructions": INSTRUCTIONS},
+        }, (conn_index, hub.wire_by_conn[conn_index][:2])
     assert [error.recoverable for error in rec.errors] == [True, True], rec.errors
     # the turn still completed end to end after the recovery
     assert rec.assistant_items == [turn["transcript"]], rec.assistant_items
