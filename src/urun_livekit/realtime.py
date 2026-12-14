@@ -16,19 +16,23 @@ WebSocket protocol:
   time — the session's model is bound on the connect URL, so no
   ``session.update`` names a model;
 - ``session.update`` carrying the agent's ``instructions``, its function
-  ``tools`` and ``tool_choice``, sent when the agent configures the session
+  ``tools``, ``tool_choice`` and ``output_modalities: ["audio"]`` (the
+  agent's replies are spoken), sent when the agent configures the session
   and again first thing on every reconnect. A session with no instructions
   and no tools sends none and keeps the endpoint's default behavior;
 - continuous ``input_audio_buffer.append`` of 24 kHz mono PCM16, silence
   included — the server runs its own VAD and never asks the client to
   commit or clear;
 - server-driven turns: ``input_audio_buffer.committed`` and
-  ``input_audio_buffer.speech_stopped`` arrive around the reply, whose
-  events include
+  ``input_audio_buffer.speech_stopped`` arrive around the reply, together
+  with ``conversation.item.done`` for the caller's turn, which carries the
+  server's transcript of it; the reply's events include
   ``response.created`` … ``response.output_audio.delta``,
   ``response.output_audio_transcript.delta`` (the reply's text, streamed as
   it is spoken), ``response.output_audio_transcript.done``,
-  ``response.done``;
+  ``response.done``. The server also streams the same text as
+  ``response.output_text.delta``; the adapter reads only the audio
+  transcript, so the reply's text is not doubled;
 - function calls: a response ends with a ``function_call`` output item;
   the client answers with ``conversation.item.create`` carrying a
   ``function_call_output``, and the server speaks the result in its own
@@ -40,8 +44,9 @@ LiveKit adapter capabilities:
   turns and starts replies on its own.
 - **Direct audio output** (``audio_output=True``): reply audio streams
   back as ``response.output_audio.delta`` — no TTS leg.
-- **No user transcription** (``user_transcription=False``): the adapter
-  does not add user transcripts to the session's chat history.
+- **User transcription** (``user_transcription=True``): the server's
+  transcript of each caller turn reaches the session as a final user
+  transcript and joins the chat history.
 - **No interruption**: ``interrupt()`` does not cancel the reply and
   ``message_truncation=False``.
 - **Function calling**: server function calls reach LiveKit's tool
@@ -81,6 +86,7 @@ from livekit.agents.llm.realtime import (
     GenerationCreatedEvent,
     InputSpeechStartedEvent,
     InputSpeechStoppedEvent,
+    InputTranscriptionCompleted,
     MessageGeneration,
     RealtimeCapabilities,
     RealtimeModelError,
@@ -209,7 +215,7 @@ class RealtimeModel(llm.RealtimeModel):
             capabilities=RealtimeCapabilities(
                 message_truncation=False,
                 turn_detection=True,
-                user_transcription=False,
+                user_transcription=True,
                 # the server speaks a function's result itself once it has
                 # the output; the client never sends response.create for it
                 auto_tool_reply_generation=True,
@@ -258,7 +264,11 @@ class RealtimeSession(llm.RealtimeSession):
     Events emitted for the ``AgentSession``: ``generation_created`` for
     every server reply, ``input_speech_started`` / ``input_speech_stopped``
     when the server reports them (the deployed wire sends only the stop),
+    ``input_audio_transcription_completed`` for each caller turn,
     ``metrics_collected`` per reply, and ``error`` when the wire fails.
+
+    The server may queue a new session before it starts listening;
+    ``wait_until_ready()`` returns once it listens.
     """
 
     def __init__(
@@ -277,6 +287,8 @@ class RealtimeSession(llm.RealtimeSession):
         self._open_calls: set[str] = set()
         # a reconnect replays the session configuration before anything else
         self._connections = 0
+        # set once the server listens on the current connection
+        self._ready = asyncio.Event()
 
         self._msg_ch: Chan[dict] = Chan()
         # the event the send task pulled off the channel but has not sent yet —
@@ -309,6 +321,14 @@ class RealtimeSession(llm.RealtimeSession):
     @property
     def tools(self) -> llm.ToolContext:
         return self._tools
+
+    async def wait_until_ready(self) -> None:
+        """Return once the server has started this session and applied its
+        configuration: its ``session.updated``, or its ``session.created``
+        when there was nothing to configure. The server may queue a new
+        session first, and caller audio sent before then is not heard. A
+        reconnect waits again."""
+        await self._ready.wait()
 
     # -- context sync --------------------------------------------------------
 
@@ -373,6 +393,7 @@ class RealtimeSession(llm.RealtimeSession):
             return None
         if isinstance(self._tool_choice, str) and self._tool_choice in _TOOL_CHOICES:
             session["tool_choice"] = self._tool_choice
+        session["output_modalities"] = ["audio"]
         return {"type": "session.update", "session": {"type": "realtime", **session}}
 
     def _send_session_update(self) -> None:
@@ -510,6 +531,7 @@ class RealtimeSession(llm.RealtimeSession):
 
         while work_pending():
             try:
+                self._ready.clear()  # each connection is a new server session
                 ws_conn = await self._create_ws_conn()
                 await self._run_ws(ws_conn, on_send_progress)
             except APIError as e:
@@ -702,15 +724,20 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _handle_event(self, event: dict) -> None:
         kind = event.get("type")
-        if kind == "session.queued" or kind == "session.created" or kind == "conversation.created":
+        if kind == "session.queued" or kind == "conversation.created":
             logger.debug(f"uRun realtime voice session event: {kind}")
+        elif kind == "session.created":
+            if self._session_update_event() is None:
+                self._ready.set()
+        elif kind == "session.updated":
+            self._ready.set()
         elif kind == "input_audio_buffer.speech_started":
             # not seen on the deployed wire; honored when a server sends it
             self.emit("input_speech_started", InputSpeechStartedEvent())
         elif kind == "input_audio_buffer.speech_stopped":
             self.emit(
                 "input_speech_stopped",
-                InputSpeechStoppedEvent(user_transcription_enabled=False),
+                InputSpeechStoppedEvent(user_transcription_enabled=True),
             )
         elif kind == "input_audio_buffer.committed":
             logger.debug("the server committed the turn")
@@ -728,6 +755,8 @@ class RealtimeSession(llm.RealtimeSession):
             self._handle_transcript_delta(event)
         elif kind == "response.output_audio_transcript.done":
             self._handle_transcript_done(event)
+        elif kind == "response.output_text.delta" or kind == "response.output_text.done":
+            pass  # the same text as the audio transcript; reading both would double it
         elif kind == "response.output_audio.done":
             pass
         elif kind == "response.content_part.done" or kind == "conversation.item.added":
@@ -744,7 +773,11 @@ class RealtimeSession(llm.RealtimeSession):
             else:
                 self._handle_item_done(event)
         elif kind == "conversation.item.done":
-            self._handle_item_done(event)
+            item = event.get("item") or {}
+            if item.get("type") == "message" and item.get("role") == "user":
+                self._handle_user_transcript(item)
+            else:
+                self._handle_item_done(event)
         elif kind == "response.done":
             self._handle_response_done(event)
         elif kind == "error":
@@ -872,6 +905,21 @@ class RealtimeSession(llm.RealtimeSession):
         transcript = event.get("transcript") or ""
         with contextlib.suppress(ChanClosed):
             item_generation.text_ch.send_nowait(transcript)
+
+    def _handle_user_transcript(self, item: dict) -> None:
+        """The server's transcript of a caller turn, as a final user transcript."""
+        item_id = item.get("id")
+        transcript = " ".join(
+            part["transcript"]
+            for part in item.get("content") or []
+            if isinstance(part, dict) and isinstance(part.get("transcript"), str)
+        ).strip()
+        if not isinstance(item_id, str) or not transcript:
+            return
+        self.emit(
+            "input_audio_transcription_completed",
+            InputTranscriptionCompleted(item_id=item_id, transcript=transcript, is_final=True),
+        )
 
     def _handle_item_done(self, event: dict) -> None:
         if self._current_generation is None:

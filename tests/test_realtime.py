@@ -10,14 +10,15 @@ that accepts microphone audio and streams a scripted reply:
 - ``wss://…/v1/realtime?model=voice-agent`` with bearer auth at upgrade
   time (wrong key → 401, wrong model → 404, both before the upgrade);
 - ``session.queued`` → ``session.created`` + ``conversation.created`` on
-  connect;
+  connect, and ``session.updated`` for each ``session.update``;
 - continuous ``input_audio_buffer.append`` from the client, silence
   included, and no client-side commit — the server's VAD owns the turn;
 - the server replies with ``response.created`` →
   ``response.output_audio.delta`` … → ``response.output_audio_transcript.done``
   → ``response.done`` (status ``completed``), with
-  ``input_audio_buffer.committed`` and ``speech_stopped`` arriving around
-  the reply and never a ``speech_started``;
+  ``input_audio_buffer.committed``, ``speech_stopped`` and the caller turn's
+  ``conversation.item.done`` (its transcript) arriving around the reply and
+  never a ``speech_started``;
 - a function-call turn ends its response with a ``function_call`` output
   item, waits for the client's ``function_call_output`` and then speaks
   its reply in a new server-initiated response.
@@ -122,6 +123,7 @@ class FakeVoiceHub:
             or [
                 {
                     "speech_seconds": 1.0,
+                    "heard": "Which platform?",
                     "transcript": "Platform seven.",
                     "reply_seconds": 1.0,
                 }
@@ -222,6 +224,9 @@ class FakeVoiceHub:
             event = json.loads(msg.data)
             self.wire.append(event)
             self.wire_by_conn.setdefault(conn_index, []).append(event)
+            if event.get("type") == "session.update":
+                await ws.send_str(json.dumps({"type": "session.updated", "session": {}}))
+                continue
             item = event.get("item") or {}
             if (
                 event.get("type") == "conversation.item.create"
@@ -366,6 +371,20 @@ class FakeVoiceHub:
             }
         )
         await _send({"type": "input_audio_buffer.committed", "item_id": uid})
+        if turn.get("heard"):
+            # the server's transcript of the caller's turn, as the deployed wire sends it
+            await _send(
+                {
+                    "type": "conversation.item.done",
+                    "item": {
+                        "id": uid,
+                        "type": "message",
+                        "role": "user",
+                        "status": "completed",
+                        "content": [{"type": "input_audio", "transcript": turn["heard"]}],
+                    },
+                }
+            )
         await _send({"type": "input_audio_buffer.speech_stopped"})
         deltas_sent = 0
         for offset in range(0, len(pcm), step):
@@ -665,7 +684,11 @@ async def test_native_turn_and_closure(hub: FakeVoiceHub) -> None:
     # appends: no client-side commit or clear — the server's VAD owns the turn
     assert hub.wire[0] == {
         "type": "session.update",
-        "session": {"type": "realtime", "instructions": INSTRUCTIONS},
+        "session": {
+            "type": "realtime",
+            "instructions": INSTRUCTIONS,
+            "output_modalities": ["audio"],
+        },
     }, hub.wire[0]
     kinds = {event.get("type") for event in hub.wire[1:]}
     assert kinds == {"input_audio_buffer.append"}, kinds
@@ -684,10 +707,10 @@ async def test_native_turn_and_closure(hub: FakeVoiceHub) -> None:
     )
 
     # -- the native turn: exactly one server reply, its transcript reached the
-    # session's history, and no user transcription exists to do it with
+    # session's history, and so did the server's transcript of the caller
     assert hub.replies == [turn["transcript"]], hub.replies
     assert rec.assistant_items == [turn["transcript"]], rec.assistant_items
-    assert rec.finals == [], rec.finals  # user_transcription=False, by wire
+    assert rec.finals == [turn["heard"]], rec.finals
     assert rec.errors == [], rec.errors
 
     # -- the reply audio: real 24 kHz mono frames, one segment, the exact
@@ -745,7 +768,7 @@ async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceH
     assert caps.turn_detection and caps.audio_output
     assert caps.auto_tool_reply_generation
     assert caps.mutable_instructions and caps.mutable_tools
-    assert not caps.user_transcription
+    assert caps.user_transcription
     assert not caps.message_truncation
     assert not caps.manual_function_calls
     assert not caps.can_disable_turn_detection
@@ -778,7 +801,11 @@ async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceH
         session.push_audio(silence)
         await asyncio.sleep(0.05)
 
-        configured = {"type": "realtime", "instructions": INSTRUCTIONS}
+        configured = {
+            "type": "realtime",
+            "instructions": INSTRUCTIONS,
+            "output_modalities": ["audio"],
+        }
         assert hub.wire == [
             {"type": "session.update", "session": {**configured, "tool_choice": "auto"}},
             {"type": "session.update", "session": configured},
@@ -918,7 +945,11 @@ async def test_drops_after_established_connections_are_retried(hub: FakeVoiceHub
     for conn_index in range(3):
         assert hub.wire_by_conn[conn_index][0] == {
             "type": "session.update",
-            "session": {"type": "realtime", "instructions": INSTRUCTIONS},
+            "session": {
+                "type": "realtime",
+                "instructions": INSTRUCTIONS,
+                "output_modalities": ["audio"],
+            },
         }, (conn_index, hub.wire_by_conn[conn_index][:2])
     assert [error.recoverable for error in rec.errors] == [True, True], rec.errors
     # the turn still completed end to end after the recovery
@@ -1255,3 +1286,57 @@ async def test_a_done_only_reply_still_publishes_its_whole_text() -> None:
     )
 
     assert pieces == ["Platform seven."]
+
+
+@pytest.mark.asyncio
+async def test_the_reply_text_streamed_twice_by_the_server_is_published_once() -> None:
+    """The deployed wire streams each reply's text twice, as
+    `response.output_text.delta` and as `response.output_audio_transcript.delta`,
+    interleaved; the reply's text is the audio transcript alone."""
+    generations, _item = _reply_generation()
+    session = _SessionDouble(_current_generation=generations, _transcript_delta_items=set())
+
+    pieces = _feed(
+        session,
+        {"type": "response.output_text.delta", "item_id": "item_1", "delta": "Platform "},
+        {
+            "type": "response.output_audio_transcript.delta",
+            "item_id": "item_1",
+            "delta": "Platform ",
+        },
+        {"type": "response.output_text.delta", "item_id": "item_1", "delta": "seven."},
+        {"type": "response.output_audio_transcript.delta", "item_id": "item_1", "delta": "seven."},
+        {"type": "response.output_text.done", "item_id": "item_1", "text": "Platform seven."},
+        {
+            "type": "response.output_audio_transcript.done",
+            "item_id": "item_1",
+            "transcript": "Platform seven.",
+        },
+    )
+
+    assert "".join(pieces) == "Platform seven."
+
+
+@pytest.mark.asyncio
+async def test_a_configured_session_is_ready_on_session_updated_not_session_created() -> None:
+    """The server may queue a new session before it listens: a configured
+    session is ready on the server's session.updated, an unconfigured one on
+    its session.created."""
+
+    def _session(instructions: str | None) -> _SessionDouble:
+        return _SessionDouble(
+            _ready=asyncio.Event(),
+            _instructions=instructions,
+            _tools=llm.ToolContext.empty(),
+            _tool_choice=None,
+        )
+
+    configured, bare = _session(INSTRUCTIONS), _session(None)
+    for session in (configured, bare):
+        RealtimeSession._handle_event(session, {"type": "session.queued"})
+        RealtimeSession._handle_event(session, {"type": "session.created", "session": {}})
+    assert bare._ready.is_set()
+    assert not configured._ready.is_set()
+
+    RealtimeSession._handle_event(configured, {"type": "session.updated", "session": {}})
+    await asyncio.wait_for(configured.wait_until_ready(), timeout=1)
