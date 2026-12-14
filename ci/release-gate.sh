@@ -19,8 +19,7 @@ if [ "$version" != "$py" ]; then
   exit 1
 fi
 # urun-livekit ships one package from the repo root, so the wheel
-# embeds the root LICENSE and there is no per-package copy to diff
-# (sense-sdk checks its python/ and typescript/ copies here).
+# embeds the root LICENSE and there is no per-package copy to diff.
 test -f LICENSE
 # The tag decides the release class, so it must be a canonical,
 # PyPI-publishable PEP 440 string: rc/dev segments make a
