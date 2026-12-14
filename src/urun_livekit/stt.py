@@ -75,8 +75,8 @@ logger = logging.getLogger("urun_livekit")
 SAMPLE_RATE = 24000
 """The uRun realtime transcription session's input format: 24 kHz mono PCM16."""
 
-DEFAULT_MODEL = "nemotron-3.5-asr:fp16"
-"""Default STT model id (the shared nemotron ASR card)."""
+DEFAULT_MODEL = "parakeet-tdt-0.6b-v3:bf16"
+"""Default STT model id (Parakeet TDT 0.6B v3)."""
 
 DEFAULT_BASE_URL = "https://inference.urun.sh/v1"
 """Default HTTP API root; the WebSocket URL is derived from it."""

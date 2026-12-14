@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `STT` defaults to `parakeet-tdt-0.6b-v3:bf16`, a model the hosted endpoint serves. The previous default, `nemotron-3.5-asr:fp16`, is not served there, so a default `STT()` was refused with a WebSocket 404. Pass `model="nemotron-3.5-asr:fp16"` to keep the old model on a deployment that serves it.
+
 ## 0.1.2
 
 - `urun_livekit.room_token(room, identity)` mints a LiveKit room join token for local testing, signed with explicit credentials, then `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`, then the dev server's `devkey` and `secret`. The native-room example exposes it as `python -m urun_livekit.examples.native_room token [--room demo] [--identity you] [--name you] [--valid-for 24h]`, which prints only the token on standard output; `dev`, `console` and `start` are unchanged.
