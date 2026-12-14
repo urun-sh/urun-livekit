@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `RealtimeModel` sends the agent's instructions, function tools and `tool_choice` (`auto` or `none`) in a `session.update`, again first on every reconnect; an agent with neither instructions nor tools sends none, as before. Server function calls run through LiveKit's tool runner, each output goes back as a `function_call_output`, and the server speaks the result itself (`auto_tool_reply_generation=True`, no `response.create`).
+- `RealtimeModel` reports the server's transcript of each caller turn, which arrives as the user item's `conversation.item.done`, as a final user transcript (`user_transcription=True`). The transcript reaches `user_input_transcribed` and the chat history. The reply's text comes from the audio transcript alone, so the server's parallel `response.output_text.delta` stream no longer risks doubling it.
 
 ## 0.1.2
 

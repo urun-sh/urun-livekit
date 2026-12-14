@@ -108,9 +108,11 @@ the result in its own next reply. An agent with no instructions and no
 tools sends no `session.update` and keeps the endpoint's default
 behavior. `tool_choice` is sent only as `auto` or `none`.
 
-`RealtimeModel` returns assistant transcripts, but not user transcripts.
-It does not support barge-in, and it does not send local chat history to
-the server — the server keeps its own conversation.
+`RealtimeModel` returns assistant transcripts, each reply's text once, and
+the server's transcript of each caller turn as a final user transcript.
+It does not support barge-in: it sends no `response.cancel` and no
+`conversation.item.truncate`. It does not send local chat history to the
+server, because the server keeps its own conversation.
 
 `room_token(room, identity)` returns a LiveKit join token for local
 testing; the example's `token` command uses it:
