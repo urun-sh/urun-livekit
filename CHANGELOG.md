@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.1.3
+
+0.1.2 was tagged but never reached PyPI, so 0.1.3 is the first published release with the 0.1.2 changes below.
+
 - The native-room example's `token` command also prints a LiveKit Meet link (`https://meet.livekit.io/custom?liveKitUrl=...&token=...`) that joins the room with the new token in one click.
 - The README covers only the `voice-agent` session: install, API key, one example, a complete LiveKit room walkthrough that needs only Docker, console mode, limits observed against the production endpoint, and compatibility. The speech-to-text path and the LiveKit CLI are no longer documented there.
 - `RealtimeModel` sends the agent's instructions, function tools and `tool_choice` (`auto` or `none`) in a `session.update`, again first on every reconnect; an agent with neither instructions nor tools sends none, as before. Server function calls run through LiveKit's tool runner, each output goes back as a `function_call_output`, and the server speaks the result itself (`auto_tool_reply_generation=True`, no `response.create`).
