@@ -10,6 +10,7 @@ import importlib.util
 import sys
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import jwt
 import pytest
@@ -138,6 +139,17 @@ def test_token_subcommand_options(
     assert claims.name == "Ana"
     assert abs(lifetime(out.strip()) - 90 * 60) <= 2
     assert "wss://example.livekit.cloud" in err
+
+
+def test_token_subcommand_prints_a_meet_link_that_joins_with_the_token(
+    agent, no_livekit_env: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    run_main(agent, monkeypatch, "token", "--room", "demo", "--identity", "you")
+
+    out, err = capsys.readouterr()
+    (link,) = [word for word in err.split() if word.startswith("https://meet.livekit.io/custom?")]
+    query = parse_qs(urlsplit(link).query)
+    assert query == {"liveKitUrl": ["ws://localhost:7880"], "token": [out.strip()]}
 
 
 @pytest.mark.parametrize("valid_for", ["3600s", "24h"])

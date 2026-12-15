@@ -168,16 +168,26 @@ lk dispatch create \
   own turn detection, so there is no push-to-talk or commit step.
 - The reply audio is published to the room; participants hear it
   through their client's audio output.
-- Only assistant transcripts surface in the session's chat history;
-  the endpoint does not emit user transcripts.
+- Both sides of the conversation surface in the session's chat history:
+  the server's transcript of each user turn and the agent's reply.
+- Speaking over the agent stops its reply within about 0.2 s.
 
 ## Limitations
 
-The example inherits the adapter's capabilities as described in the
-repository [README](../../README.md): no barge-in, no function
-calling, no user transcription, and no synchronization of
-`Agent.instructions` or local chat history to the server — the
-endpoint binds its behavior at connect time.
+The agent's instructions and function tools are sent to the session, and
+the endpoint calls the tools. The limits are those of the repository
+[README](../../README.md):
+
+- Only the `voice-agent` model is available: one endpoint does turn
+  detection, speech recognition, the reply and the voice. You can't pick
+  separate speech-to-text, LLM or text-to-speech models.
+- The endpoint ends the user's turn after 500 ms of silence.
+- When the user cuts a reply short, the reply's message in the chat history
+  still holds the whole reply the model wrote, including the words that were
+  never played.
+- A new session can wait for capacity before it starts. While it waits, the
+  server sends only `session.queued` events. With four sessions opened at
+  once, the third waited 3 s and the fourth 14 s.
 
 ## Troubleshooting
 
