@@ -21,6 +21,7 @@ import os
 import re
 import sys
 from datetime import timedelta
+from urllib.parse import urlencode
 
 from livekit.agents import (
     Agent,
@@ -96,10 +97,17 @@ def print_token(argv: list[str]) -> None:
     url = os.environ.get("LIVEKIT_URL") or "ws://localhost:7880"
     print(token)
     print(
-        f"To join room {args.room!r} as {args.identity!r}, open https://meet.livekit.io,"
-        f" choose the Custom tab, enter {url} as the server URL and paste the token above.",
+        f"To join room {args.room!r} as {args.identity!r}, open this LiveKit Meet link:\n"
+        f"  {meet_link(url, token)}\n"
+        f"or open https://meet.livekit.io, choose the Custom tab, enter {url} as the"
+        " server URL and paste the token above.",
         file=sys.stderr,
     )
+
+
+def meet_link(url: str, token: str) -> str:
+    """A LiveKit Meet link that joins ``url`` with ``token`` in one click."""
+    return "https://meet.livekit.io/custom?" + urlencode({"liveKitUrl": url, "token": token})
 
 
 def main() -> None:
