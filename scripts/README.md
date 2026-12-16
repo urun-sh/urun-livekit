@@ -17,9 +17,7 @@ git push origin v0.2.0
 No bot can do this step. The repository's `release tags` ruleset protects
 `v*` tag creation, update and deletion and its bypass list is empty, so no
 actor — automation included — can create or move a release tag outside
-repository rules. The push triggers the tag-driven release workflow, which
-publishes to PyPI through trusted publishing only once the owner has given
-the go-ahead.
+repository rules. The push triggers the tag-driven release workflow.
 
 ## Step 2 — wait for the release workflow
 
@@ -79,9 +77,9 @@ Exit codes: `0` verified, `1` a named check failed, `2` a registry or
 tooling was unreachable. Any nonzero exit means *not verified* — a network
 failure prints `fail registry_unreachable …` and never a green line.
 
-Record the `RESULT` line and the digests with the release ticket; the
-packaged example run (from a `urun-livekit` install in a clean venv)
-completes the acceptance evidence.
+Keep the `RESULT` line and the digests with the release notes; running the
+packaged example from a `urun-livekit` install in a clean venv completes the
+check.
 
 ## When a check fails
 

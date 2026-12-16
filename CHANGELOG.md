@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Package metadata declares the license as the SPDX expression `BSD-2-Clause` and links the issue tracker and changelog.
+
 ## 0.1.4
 
 0.1.3 was tagged but never reached PyPI, so 0.1.4 is the first published release with the 0.1.3 changes below.
