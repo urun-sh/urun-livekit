@@ -17,6 +17,16 @@ checks:
       setup: [uv]
       env: {UV_PYTHON: "3.13"}
       run: *test
+    # A secret deleted from the tree still ships in Git: scan the tree and the
+    # full history of every ref. .gitleaks.toml exempts only the token tests'
+    # fixed fake signing secrets.
+    - name: secrets
+      setup: [go]
+      fetch_depth: 0
+      run: |
+        go install github.com/zricethezav/gitleaks/v8@v8.24.3
+        "$(go env GOPATH)/bin/gitleaks" dir --redact .
+        "$(go env GOPATH)/bin/gitleaks" git --redact --log-opts="--full-history --all -m" .
 
 tags:
   - pattern: "v*"

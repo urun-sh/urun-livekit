@@ -152,5 +152,8 @@ microphone.
 - Python 3.12 and 3.13.
 - `livekit-agents==1.8.13` (pinned).
 
-BSD 2-Clause; see [LICENSE](LICENSE). To report a vulnerability, see
-[SECURITY.md](SECURITY.md).
+BSD 2-Clause; see [LICENSE](https://github.com/urun-sh/urun-livekit/blob/main/LICENSE).
+Changes are listed in
+[CHANGELOG.md](https://github.com/urun-sh/urun-livekit/blob/main/CHANGELOG.md);
+to report a vulnerability, see
+[SECURITY.md](https://github.com/urun-sh/urun-livekit/blob/main/SECURITY.md).

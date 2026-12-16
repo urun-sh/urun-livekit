@@ -1,0 +1,8 @@
+# The token tests sign with two fixed, fake LiveKit secrets; only those exact
+# strings are exempt.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Fake LiveKit signing secrets in tests/test_tokens.py"
+regexes = ['''^(env|arg)-secret-long-enough-for-hs256$''']
