@@ -5,6 +5,10 @@
 - Package metadata declares the license as the SPDX expression `BSD-2-Clause` and links the issue tracker and changelog.
 - `python -m urun_livekit.examples.restaurant console` takes a practice pickup
   order with a per-session cart and Python pricing. It also runs in a room.
+- The README's Limits no longer claim that a cut-short reply's message keeps
+  the whole reply in the chat history: the history can end at the last text
+  streamed before the cut, while the model's transcript may hold words that
+  were never played.
 
 ## 0.1.4
 
