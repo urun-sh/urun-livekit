@@ -164,9 +164,10 @@ order or collects payment. Press Ctrl+C to exit.
   detection, speech recognition, the reply and the voice. You can't pick
   separate speech-to-text, LLM or text-to-speech models.
 - The endpoint ends the user's turn after 500 ms of silence.
-- When the user cuts a reply short, the reply's message in the chat history
-  still holds the whole reply the model wrote, including the words that were
-  never played.
+- When the user cuts a reply short, what gets recorded can differ from what
+  was spoken. The model's transcript of the reply may hold words that were
+  never played, while the chat history can end earlier, at the last text
+  streamed before the cut. Neither is guaranteed to match the audio.
 - A new session can wait for capacity before it starts. While it waits, the
   server sends only `session.queued` events. With four sessions opened at
   once, the third waited 3 s and the fourth 14 s.
