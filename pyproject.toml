@@ -1,14 +1,13 @@
-# The backend is pinned so a release retry resolves the same build backend
-# version as the original run: metadata output changes between hatchling
-# releases, and a retry that rebuilt differently would fail the release
-# workflow's digest verification against what PyPI already serves.
+# The backend is pinned so every build resolves the same hatchling: metadata
+# output changes between releases. 1.27.0 writes Metadata-Version 2.4; newer
+# releases write 2.5, which the release workflow's PyPI publish step rejects.
 [build-system]
-requires = ["hatchling==1.33.0"]
+requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "urun-livekit"
-version = "0.1.3"
+version = "0.1.4"
 description = "uRun realtime voice models and streaming speech-to-text for LiveKit Agents"
 readme = "README.md"
 license = { file = "LICENSE" }
