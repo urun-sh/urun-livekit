@@ -134,6 +134,30 @@ python -m urun_livekit.examples.native_room console
 `--list-devices` lists audio devices and `--input-device <id>` picks a
 microphone.
 
+## Take a restaurant order
+
+With the same `examples` extra and `URUN_API_KEY`, put on headphones and run:
+
+```sh
+python -m urun_livekit.examples.restaurant console
+```
+
+For a room, run `python -m urun_livekit.examples.restaurant dev` **instead of**
+the native-room worker in step 2 above. Use the same server and token commands.
+
+Speak first. Wait for each reply before making the next change:
+
+1. “Sam here. For pickup at 7:30 PM, two veggie burgers, one large fries and two lemonades.”
+2. “Swap one burger for a chicken sandwich. No onions on the veggie burger.”
+3. “Make that one lemonade and move pickup to 8 PM. Read back my order.”
+
+The menu is $8 per veggie burger, $10 per chicken sandwich, $4 per large fries
+and $3 per lemonade. The totals are **$26, $28 and $25**, with no tax or fees.
+`update_cart` sets quantities and calculates the total in Python. `get_cart`
+reads the current order. Listen for missed changes and repeat them if needed.
+Each session starts empty. This demo sends audio to uRun but never submits an
+order or collects payment. Press Ctrl+C to exit.
+
 ## Limits
 
 - Only the `voice-agent` model is available: one endpoint does turn
