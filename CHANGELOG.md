@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.5
 
 - Package metadata declares the license as the SPDX expression `BSD-2-Clause` and links the issue tracker and changelog.
+- `python -m urun_livekit.examples.restaurant console` takes a practice pickup
+  order with a per-session cart and Python pricing. It also runs in a room.
 
 ## 0.1.4
 
