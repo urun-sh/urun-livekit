@@ -2,29 +2,90 @@
 
 `urun_livekit.RealtimeModel` runs a [LiveKit Agents](https://docs.livekit.io/agents/) voice agent on [uRun](https://urun.sh)'s `voice-agent` session: one WebSocket takes the user's speech and returns the agent's spoken reply, in place of separate STT, LLM and TTS plugins.
 
-## Install
+## Quickstart
 
-Python 3.12 or 3.13. The `examples` extra adds `sounddevice`, which the
-terminal example below uses for your microphone and speakers:
+Python 3.12 or 3.13. The `examples` extra adds `sounddevice`, which the demo
+uses for your microphone and speakers:
 
 ```sh
 pip install 'urun-livekit[examples]'
+export URUN_API_KEY="urun_sk_..."   # create a key in https://console.urun.sh/settings/api-keys
+python -m urun_livekit.examples.native_room console
 ```
 
-On Linux, `sounddevice` also needs the PortAudio library. On Ubuntu or Debian:
+Wear headphones. Console mode uses your microphone and speakers directly, with no LiveKit server and no token. Speak, then pause: the agent answers when the endpoint detects the end of your turn.
+
+On Linux, `sudo apt install libportaudio2` first (Ubuntu or Debian). `--list-devices` lists audio devices and `--input-device <id>` picks a microphone.
+
+## Take a restaurant order
+
+With the same `examples` extra and `URUN_API_KEY`, put on headphones and run:
 
 ```sh
-sudo apt install libportaudio2
+python -m urun_livekit.examples.restaurant console
 ```
 
-## API key
+For a room, run `python -m urun_livekit.examples.restaurant dev` **instead of**
+the native-room worker in step 2 of the room steps below. Use the same server and token commands.
 
-Create a key in the [uRun console](https://console.urun.sh/settings/api-keys)
-and export it on the machine that runs the agent:
+Speak first. Wait for each reply before making the next change:
 
-```sh
-export URUN_API_KEY="urun_sk_..."
-```
+1. “Sam here. For pickup at 7:30 PM, two veggie burgers, one large fries and two lemonades.”
+2. “Swap one burger for a chicken sandwich. No onions on the veggie burger.”
+3. “Make that one lemonade and move pickup to 8 PM. Read back my order.”
+
+The menu is $8 per veggie burger, $10 per chicken sandwich, $4 per large fries
+and $3 per lemonade. The totals are **$26, $28 and $25**, with no tax or fees.
+`update_cart` sets quantities and calculates the total in Python. `get_cart`
+reads the current order. Listen for missed changes and repeat them if needed.
+Each session starts empty. This demo sends audio to uRun but never submits an
+order or collects payment. Press Ctrl+C to exit.
+
+## In a LiveKit room
+
+The package ships a one-file agent, `urun_livekit.examples.native_room`. You
+can also talk to it in a LiveKit room from your browser.
+
+You need [Docker](https://docs.docker.com/get-docker/) to run a local
+[LiveKit server](https://docs.livekit.io/home/self-hosting/local/); the rest
+comes with `pip install 'urun-livekit[examples]'`.
+
+1. Start the LiveKit server in dev mode. Its built-in API key and secret are
+   `devkey` and `secret`; no LiveKit Cloud account is needed:
+
+   ```sh
+   docker run --rm -p 7880:7880 -p 7881:7881 -p 7882:7882/udp \
+     livekit/livekit-server --dev --bind 0.0.0.0
+   ```
+
+2. In a second shell, start the agent. Wait for `registered worker` in its log:
+
+   ```sh
+   export URUN_API_KEY="urun_sk_..."
+   export LIVEKIT_URL=ws://localhost:7880
+   export LIVEKIT_API_KEY=devkey
+   export LIVEKIT_API_SECRET=secret
+   python -m urun_livekit.examples.native_room dev
+   ```
+
+3. In a third shell, create a join token for room `demo`. It is signed with
+   the dev server's key and secret unless `LIVEKIT_API_KEY` and
+   `LIVEKIT_API_SECRET` say otherwise:
+
+   ```sh
+   python -m urun_livekit.examples.native_room token --room demo --identity you
+   ```
+
+   It prints the token, and a [LiveKit Meet](https://meet.livekit.io) link
+   that joins the room with it.
+
+4. Open the link in a browser on the same machine and allow the
+   microphone. (Without the link: open https://meet.livekit.io, choose the
+   **Custom** tab, enter `ws://localhost:7880` as the server URL and paste the
+   token.) The agent joins the room within a few seconds.
+
+5. Say something, then pause. The agent answers by voice in the room when the
+   endpoint detects the end of your turn. It does not speak first.
 
 ## Example
 
@@ -73,90 +134,6 @@ if __name__ == "__main__":
 The agent's instructions and function tools are sent to the session; the
 endpoint calls the tools, and LiveKit runs them and returns their results.
 Speaking over the agent stops its reply within about 0.2 s.
-
-## Run the shipped example
-
-The package ships a one-file agent, `urun_livekit.examples.native_room`. You
-can talk to it in a LiveKit room from your browser, or from your terminal.
-
-### In a LiveKit room
-
-You need [Docker](https://docs.docker.com/get-docker/) to run a local
-[LiveKit server](https://docs.livekit.io/home/self-hosting/local/); the rest
-comes with `pip install 'urun-livekit[examples]'`.
-
-1. Start the LiveKit server in dev mode. Its built-in API key and secret are
-   `devkey` and `secret`; no LiveKit Cloud account is needed:
-
-   ```sh
-   docker run --rm -p 7880:7880 -p 7881:7881 -p 7882:7882/udp \
-     livekit/livekit-server --dev --bind 0.0.0.0
-   ```
-
-2. In a second shell, start the agent. Wait for `registered worker` in its log:
-
-   ```sh
-   export URUN_API_KEY="urun_sk_..."
-   export LIVEKIT_URL=ws://localhost:7880
-   export LIVEKIT_API_KEY=devkey
-   export LIVEKIT_API_SECRET=secret
-   python -m urun_livekit.examples.native_room dev
-   ```
-
-3. In a third shell, create a join token for room `demo`. It is signed with
-   the dev server's key and secret unless `LIVEKIT_API_KEY` and
-   `LIVEKIT_API_SECRET` say otherwise:
-
-   ```sh
-   python -m urun_livekit.examples.native_room token --room demo --identity you
-   ```
-
-   It prints the token, and a [LiveKit Meet](https://meet.livekit.io) link
-   that joins the room with it.
-
-4. Open the link in a browser on the same machine and allow the
-   microphone. (Without the link: open https://meet.livekit.io, choose the
-   **Custom** tab, enter `ws://localhost:7880` as the server URL and paste the
-   token.) The agent joins the room within a few seconds.
-
-5. Say something, then pause. The agent answers by voice in the room when the
-   endpoint detects the end of your turn. It does not speak first.
-
-### In your terminal
-
-Console mode uses your microphone and speakers directly, with no LiveKit
-server and no token. Wear headphones:
-
-```sh
-python -m urun_livekit.examples.native_room console
-```
-
-`--list-devices` lists audio devices and `--input-device <id>` picks a
-microphone.
-
-## Take a restaurant order
-
-With the same `examples` extra and `URUN_API_KEY`, put on headphones and run:
-
-```sh
-python -m urun_livekit.examples.restaurant console
-```
-
-For a room, run `python -m urun_livekit.examples.restaurant dev` **instead of**
-the native-room worker in step 2 above. Use the same server and token commands.
-
-Speak first. Wait for each reply before making the next change:
-
-1. “Sam here. For pickup at 7:30 PM, two veggie burgers, one large fries and two lemonades.”
-2. “Swap one burger for a chicken sandwich. No onions on the veggie burger.”
-3. “Make that one lemonade and move pickup to 8 PM. Read back my order.”
-
-The menu is $8 per veggie burger, $10 per chicken sandwich, $4 per large fries
-and $3 per lemonade. The totals are **$26, $28 and $25**, with no tax or fees.
-`update_cart` sets quantities and calculates the total in Python. `get_cart`
-reads the current order. Listen for missed changes and repeat them if needed.
-Each session starts empty. This demo sends audio to uRun but never submits an
-order or collects payment. Press Ctrl+C to exit.
 
 ## Limits
 

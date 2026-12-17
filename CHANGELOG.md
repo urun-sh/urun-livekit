@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6
+
+- README: quickstart first. One Quickstart section replaces the Install and API key sections, followed by the restaurant example, the LiveKit room steps, the code example, limits and compatibility.
+
 ## 0.1.5
 
 - Package metadata declares the license as the SPDX expression `BSD-2-Clause` and links the issue tracker and changelog.
