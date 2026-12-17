@@ -47,8 +47,12 @@ LiveKit adapter capabilities:
 - **User transcription** (``user_transcription=True``): the server's
   transcript of each caller turn reaches the session as a final user
   transcript and joins the chat history.
-- **No interruption**: ``interrupt()`` does not cancel the reply and
-  ``message_truncation=False``.
+- **Server-side interruption**: speaking over a reply makes the server
+  send ``input_audio_buffer.speech_started`` and cancel the reply
+  (``response.done`` with status ``cancelled``); LiveKit stops the local
+  playout on that event. The server keeps only the heard part of the reply
+  in its own history, so ``interrupt()`` and ``truncate()`` send nothing
+  and ``message_truncation=False``.
 - **Function calling**: server function calls reach LiveKit's tool
   runner and their outputs go back to the server, which continues the
   turn itself (``auto_tool_reply_generation=True``).
@@ -263,7 +267,7 @@ class RealtimeSession(llm.RealtimeSession):
 
     Events emitted for the ``AgentSession``: ``generation_created`` for
     every server reply, ``input_speech_started`` / ``input_speech_stopped``
-    when the server reports them (the deployed wire sends only the stop),
+    when the server reports them,
     ``input_audio_transcription_completed`` for each caller turn,
     ``metrics_collected`` per reply, and ``error`` when the wire fails.
 
@@ -296,9 +300,11 @@ class RealtimeSession(llm.RealtimeSession):
         # send task) cannot drop an event the channel no longer holds
         self._pending_send: dict | None = None
         self._input_resampler: rtc.AudioResampler | None = None
-        # 100 ms appends, silence included — the server's VAD owns the turn
+        # 20 ms appends, the server's own ingest frame, silence included: the
+        # server's VAD owns the turn, and a caller's onset reaches it without
+        # waiting for a larger buffer to fill
         self._bstream = utils.audio.AudioByteStream(
-            SAMPLE_RATE, NUM_CHANNELS, samples_per_channel=SAMPLE_RATE // 10
+            SAMPLE_RATE, NUM_CHANNELS, samples_per_channel=SAMPLE_RATE // 50
         )
 
         self._closing = False
@@ -469,9 +475,8 @@ class RealtimeSession(llm.RealtimeSession):
         return fut
 
     def interrupt(self) -> None:
-        # the wire carries no speech_started signal and no response.cancel
-        # was observed; a spoken reply cannot be barged in on
-        logger.debug("interrupt is a no-op: the uRun voice wire does not support interruption")
+        # the server cancels its own reply on the caller's speech onset
+        logger.debug("interrupt is a no-op: the server cancels the reply itself")
 
     def truncate(
         self,
@@ -481,7 +486,7 @@ class RealtimeSession(llm.RealtimeSession):
         audio_end_ms: int,
         audio_transcript: NotGivenOr[str] = NOT_GIVEN,
     ) -> None:
-        logger.debug("truncate is a no-op: the uRun voice wire does not support truncation")
+        logger.debug("truncate is a no-op: the server truncates the reply to what was heard")
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -732,7 +737,7 @@ class RealtimeSession(llm.RealtimeSession):
         elif kind == "session.updated":
             self._ready.set()
         elif kind == "input_audio_buffer.speech_started":
-            # not seen on the deployed wire; honored when a server sends it
+            # the server's onset of caller speech; it cancels the reply in flight
             self.emit("input_speech_started", InputSpeechStartedEvent())
         elif kind == "input_audio_buffer.speech_stopped":
             self.emit(
