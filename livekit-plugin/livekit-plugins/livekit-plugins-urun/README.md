@@ -47,7 +47,9 @@ server = AgentServer()
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
-    session = AgentSession(llm=urun.RealtimeModel())
+    # the server tells the agent's own echo from the user's speech, so LiveKit's
+    # AEC warm-up would only keep the user from being heard during the first reply
+    session = AgentSession(llm=urun.RealtimeModel(), aec_warmup_duration=None)
     await session.start(agent=Assistant(), room=ctx.room)
 
 
@@ -55,7 +57,7 @@ if __name__ == "__main__":
     cli.run_app(server)
 ```
 
-The agent's instructions and function tools are sent to the session. When the model calls a tool, LiveKit runs the function and the model speaks the result.
+The agent's instructions and function tools are sent to the session. When the model calls a tool, LiveKit runs the function and the model speaks the result. When the user speaks over a reply, the server cancels the reply and LiveKit stops its playout.
 
 ### Speech-to-text
 
@@ -99,7 +101,7 @@ The transcription session has no turn detection of its own. When the `AgentSessi
 
 - Both sessions take 24 kHz mono PCM16; the plugin resamples input audio to that rate.
 - `RealtimeModel` doesn't speak first: it replies only after the user's first turn. The model ends a user turn after 500 ms of silence, and server-side turn detection can't be turned off.
-- `RealtimeModel.interrupt()` and `truncate()` send nothing to the server, and `commit_audio()` is ignored because the server commits turns. When the user cuts a reply short, the chat history can end at the last text streamed before the cut, while the model's transcript of the reply may hold words that were never played.
+- `RealtimeModel.interrupt()` and `truncate()` send nothing to the server, which cancels and truncates replies itself, and `commit_audio()` is ignored because the server commits turns. When the user cuts a reply short, the chat history can end at the last text streamed before the cut, while the model's transcript of the reply may hold words that were never played.
 - `RealtimeModel` sends `tool_choice` only as `auto` or `none`, and does not support manual function calls.
 - A new session can wait in a queue for capacity before it starts.
 - `STT` supports streaming only; `recognize()` raises `NotImplementedError`.
