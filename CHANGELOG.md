@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `livekit-plugin/` adds `livekit-plugins-urun`, the livekit/agents plugin layout of the realtime model plus a streaming `STT`, for `livekit-agents` 1.9.4 and later on Python 3.10 and later. It is not part of the `urun-livekit` distribution; `livekit-plugin/check.sh` runs the livekit/agents checks on it.
+- The README states that the uRun team develops and maintains the integration.
+
 ## 0.1.6
 
 - README: quickstart first. One Quickstart section replaces the Install and API key sections, followed by the restaurant example, the LiveKit room steps, the code example, limits and compatibility.

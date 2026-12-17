@@ -66,9 +66,10 @@ artifacts = ["src/urun_livekit/examples"]
 
 # Hatchling excludes `.venv` from the sdist by default but not siblings
 # like `.venv-3.12`; a virtual environment in the source tree fails the
-# sdist build outright.
+# sdist build outright. livekit-plugin/ is a separate package with its own
+# build, laid out for the livekit/agents repository.
 [tool.hatch.build.targets.sdist]
-exclude = [".venv*"]
+exclude = [".venv*", "/livekit-plugin"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
@@ -79,8 +80,9 @@ testpaths = ["tests"]
 line-length = 100
 src = ["src", "tests"]
 # src/urun_livekit/examples is a build-time staging copy of examples/, not
-# hand-written package code.
-extend-exclude = ["src/urun_livekit/examples"]
+# hand-written package code. livekit-plugin/ follows the livekit/agents lint
+# configuration; livekit-plugin/check.sh runs it.
+extend-exclude = ["src/urun_livekit/examples", "livekit-plugin"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP"]
