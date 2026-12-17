@@ -13,6 +13,8 @@
   `input_audio_buffer.speech_started` and cancels the reply itself.
 - README: the barge-in stop time is now the measured value, 0.33 s median and
   0.36 s at the 95th percentile, replacing "about 0.2 s".
+- `livekit-plugin/` adds `livekit-plugins-urun`, the livekit/agents plugin layout of the realtime model plus a streaming `STT`, for `livekit-agents` 1.9.4 and later on Python 3.10 and later. It is not part of the `urun-livekit` distribution; `livekit-plugin/check.sh` runs the livekit/agents checks on it.
+- The README states that the uRun team develops and maintains the integration.
 
 ## 0.1.6
 

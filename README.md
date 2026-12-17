@@ -2,6 +2,10 @@
 
 `urun_livekit.RealtimeModel` runs a [LiveKit Agents](https://docs.livekit.io/agents/) voice agent on [uRun](https://urun.sh)'s `voice-agent` session: one WebSocket takes the user's speech and returns the agent's spoken reply, in place of separate STT, LLM and TTS plugins.
 
+This integration is developed and maintained by the uRun team.
+
+[`livekit-plugin/`](https://github.com/urun-sh/urun-livekit/tree/main/livekit-plugin) holds `livekit-plugins-urun`, the same realtime model and a streaming `STT` in the livekit/agents plugin layout (`from livekit.plugins import urun`), for `livekit-agents` 1.9.4 and later.
+
 ## Quickstart
 
 Python 3.12 or 3.13. The `examples` extra adds `sounddevice`, which the demo
