@@ -59,7 +59,10 @@ def restaurant_agent() -> Agent:
 async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     model = RealtimeModel(base_url=os.environ.get("URUN_BASE_URL") or DEFAULT_BASE_URL)
-    session = AgentSession(llm=model)
+    # the endpoint tells the agent's own echo from the caller's speech;
+    # LiveKit's AEC warm-up would send it silence for the first 3 s of the
+    # agent's first reply
+    session = AgentSession(llm=model, aec_warmup_duration=None)
     await session.start(room=ctx.room, agent=restaurant_agent())
 
 

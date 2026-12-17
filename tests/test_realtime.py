@@ -70,8 +70,8 @@ INPUT_SAMPLE_RATE = 48_000
 
 REPLY_SAMPLE_RATE = 24_000
 
-TRAILING_SILENCE_CHUNKS = 3
-"""Silence chunks (100 ms each) after speech before the server fires its reply."""
+TRAILING_SILENCE_CHUNKS = 15
+"""Silence chunks (20 ms each) after speech before the server fires its reply."""
 
 INSTRUCTIONS = "Give short platform answers."
 
@@ -696,7 +696,7 @@ async def test_native_turn_and_closure(hub: FakeVoiceHub) -> None:
     # -- the append is continuous and includes silence: lead-in and trailing
     # silence reached the server alongside the speech
     assert hub.appended, "no audio reached the realtime session"
-    chunk_bytes = REPLY_SAMPLE_RATE // 10 * 2  # 100 ms of 24 kHz mono PCM16
+    chunk_bytes = REPLY_SAMPLE_RATE // 50 * 2  # 20 ms of 24 kHz mono PCM16
     assert all(len(chunk) == chunk_bytes for chunk in hub.appended), [
         len(chunk) for chunk in hub.appended
     ]
@@ -797,7 +797,7 @@ async def test_context_sync_sends_only_the_session_configuration(hub: FakeVoiceH
         session.commit_audio()
         session.clear_audio()
 
-        silence = rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400)
+        silence = rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480)
         session.push_audio(silence)
         await asyncio.sleep(0.05)
 
@@ -1127,14 +1127,14 @@ async def test_aclose_drains_queued_events_across_a_connection_loss(
     session.on("error", lambda ev: (errors.append(ev), got_error.set()))
     try:
         # the first append reaches the server, which then aborts the transport
-        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400))
+        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480))
         await asyncio.wait_for(got_error.wait(), timeout=10.0)
         assert [error.recoverable for error in errors] == [True], errors
     finally:
         # appends queue up while the session is down, and aclose() lands inside
         # the retry sleep — only a reconnect can still deliver them
         for _ in range(4):
-            session.push_audio(rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400))
+            session.push_audio(rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480))
         await session.aclose()
         # the graceful close handshake must be complete before the model tears
         # down; the server replies a moment after aclose() unblocks, so poll
@@ -1194,7 +1194,7 @@ async def test_an_event_pulled_for_send_is_replayed_on_the_reconnect(
 
         # the append is pulled off the channel, the send resets, and the
         # reconnect must replay it rather than lose it
-        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 2400, REPLY_SAMPLE_RATE, 1, 2400))
+        session.push_audio(rtc.AudioFrame(b"\x00\x00" * 480, REPLY_SAMPLE_RATE, 1, 480))
         for _ in range(500):
             if len(sent) >= 1:
                 break
