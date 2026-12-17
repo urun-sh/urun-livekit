@@ -123,7 +123,11 @@ server = AgentServer()
 @server.rtc_session()
 async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
-    session = AgentSession(llm=RealtimeModel())
+    # The endpoint tells the agent's own echo from the caller's speech.
+    # LiveKit's AEC warm-up would send it silence for the first 3 s of the
+    # agent's first reply, so a caller who speaks over that reply would not
+    # be heard until the warm-up ends.
+    session = AgentSession(llm=RealtimeModel(), aec_warmup_duration=None)
     await session.start(room=ctx.room, agent=Assistant())
 
 
@@ -133,7 +137,9 @@ if __name__ == "__main__":
 
 The agent's instructions and function tools are sent to the session; the
 endpoint calls the tools, and LiveKit runs them and returns their results.
-Speaking over the agent stops its reply within about 0.2 s.
+Speaking over the agent stops its reply about 0.33 s after the caller starts
+(median; 0.36 s at the 95th percentile), timed from the caller's first audio
+frame to the last reply sample LiveKit plays.
 
 ## Limits
 

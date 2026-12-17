@@ -54,7 +54,10 @@ async def entrypoint(ctx: JobContext) -> None:
         # URL is derived from this /v1 root and the model is bound to it
         base_url=os.environ.get("URUN_BASE_URL") or DEFAULT_BASE_URL,
     )
-    session = AgentSession(llm=model)
+    # the endpoint tells the agent's own echo from the caller's speech;
+    # LiveKit's AEC warm-up would send it silence for the first 3 s of the
+    # agent's first reply
+    session = AgentSession(llm=model, aec_warmup_duration=None)
     # Instructions stay local: the uRun voice endpoint binds its behavior
     # at connect time and receives no instruction sync from the session.
     await session.start(room=ctx.room, agent=Agent(instructions=""))
