@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- The session sends caller audio in 20 ms appends instead of 100 ms. The
+  server sees the start of a barge-in up to 80 ms sooner.
+- The README and both examples build the session with
+  `AgentSession(llm=model, aec_warmup_duration=None)`. The endpoint tells the
+  agent's own echo from the caller's speech. LiveKit's default 3 s AEC warm-up
+  replaced the caller's audio with silence during the agent's first reply, so
+  a caller who spoke over that reply was not heard for about 2 s.
+- The docstrings now describe server-side interruption: the endpoint sends
+  `input_audio_buffer.speech_started` and cancels the reply itself.
+- README: the barge-in stop time is now the measured value, 0.33 s median and
+  0.36 s at the 95th percentile, replacing "about 0.2 s".
 - `livekit-plugin/` adds `livekit-plugins-urun`, the livekit/agents plugin layout of the realtime model plus a streaming `STT`, for `livekit-agents` 1.9.4 and later on Python 3.10 and later. It is not part of the `urun-livekit` distribution; `livekit-plugin/check.sh` runs the livekit/agents checks on it.
 - The README states that the uRun team develops and maintains the integration.
 
