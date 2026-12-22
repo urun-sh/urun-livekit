@@ -756,12 +756,11 @@ class RealitaPerformer:
         speech = self._speech
         while speech.cuts == cuts:
             await self._while_running(speech.ended.wait(), "the line did not end", length)
-            if speech.voiced <= voiced:
-                # Silence that ended an earlier line is not the end of this one.
+            if speech.voiced <= voiced or speech.speaking:
+                # The silence ended an earlier line, or speech is being heard
+                # again: wait for its end.
                 speech.ended.clear()
-            elif speech.speaking or (
-                speech.voiced < at_least and time.monotonic() - speech.last_voice < _LINES_GAP
-            ):
+            elif speech.voiced < at_least and time.monotonic() - speech.last_voice < _LINES_GAP:
                 await asyncio.sleep(0.05)  # between two of the queued lines
             else:
                 return
