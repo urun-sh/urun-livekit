@@ -1317,6 +1317,20 @@ async def test_the_reply_text_streamed_twice_by_the_server_is_published_once() -
     assert "".join(pieces) == "Platform seven."
 
 
+def test_queue_progress_is_visible_before_admission(caplog: pytest.LogCaptureFixture) -> None:
+    session = _SessionDouble(_ready=asyncio.Event())
+    with caplog.at_level(logging.INFO, logger="urun_livekit"):
+        RealtimeSession._handle_event(session, {"type": "session.queued"})
+        RealtimeSession._handle_event(
+            session, {"type": "session.queued", "position": 2, "waited_ms": 30299}
+        )
+    assert caplog.messages == [
+        "Waiting for uRun voice capacity",
+        "Waiting for uRun voice capacity (position 2, waited 30s)",
+    ]
+    assert not session._ready.is_set()
+
+
 @pytest.mark.asyncio
 async def test_a_configured_session_is_ready_on_session_updated_not_session_created() -> None:
     """The server may queue a new session before it listens: a configured
