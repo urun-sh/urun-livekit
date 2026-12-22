@@ -165,7 +165,9 @@ async def run(args: argparse.Namespace) -> None:
             participant = await utils.wait_for_participant(
                 room, identity=args.caller, kind=DEFAULT_PARTICIPANT_KINDS
             )
-            caller = participant.identity
+            # The one the session listens to: with several joining at once, the
+            # first to be ready need not be it.
+            caller = (session.room_io.linked_participant or participant).identity
             await host.realtime_llm_session.wait_until_ready()
 
         ready = asyncio.ensure_future(listening())
