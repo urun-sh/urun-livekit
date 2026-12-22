@@ -84,6 +84,15 @@ import sys
 
 import urun_livekit
 from urun_livekit import DEFAULT_BASE_URL, RealtimeModel, STT
+# The Realita media tap ships in the wheel, with its dependencies' licenses.
+from urun_livekit.realita import _performer
+
+assert _performer.TAP.is_file(), _performer.TAP
+assert _performer.TAP.with_name("tap.bundle.LICENSES.txt").is_file()
+subprocess.run(["node", str(_performer.TAP)], stdin=subprocess.DEVNULL, check=True, timeout=60)
+subprocess.run(
+    [sys.executable, "-m", "urun_livekit.examples.realita", "--help"], check=True
+)
 # The wheel must carry the staged native-room example, and its
 # module must resolve the entrypoint by package-relative import so
 # job subprocesses can unpickle it.

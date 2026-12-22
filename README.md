@@ -156,11 +156,31 @@ frame to the last reply sample LiveKit plays.
   these at `INFO`, including position and elapsed wait when supplied.
   `wait_until_ready()` continues to wait for the session to accept audio.
 
-## Video performer
+## Realita video performer (preview)
 
-[`bridges/realita`](https://github.com/urun-sh/urun-livekit/tree/main/bridges/realita)
-publishes a Realita video performance into a room as one participant. It runs
-from a repository checkout and is not part of the package.
+`urun_livekit.realita` puts a Realita video performance into a LiveKit room as
+one participant with a camera and a microphone track, and speaks the lines you
+give it. It needs Node.js 22 or newer on `PATH`.
+
+```sh
+pip install 'urun-livekit[realita]'
+```
+
+```python
+from urun_livekit.realita import RealitaPerformer
+
+performer = RealitaPerformer(reference_image="performer.png", prompt="A friendly host.")
+await performer.start(room)  # a connected livekit.rtc.Room
+await performer.say("Hello, and welcome.")
+await performer.aclose()  # ends the session and frees its seat
+```
+
+Limits: it is a preview whose API can change; it speaks fixed lines and does not
+listen, converse or support interruption. It is verified live at 1920x1080
+(Realita's default) and at 1344x768 (`params={"vsr": False}`); the one live
+1080p run, on a 2 vCPU machine, froze the picture once for 3 s. The
+[example](https://github.com/urun-sh/urun-livekit/tree/main/examples/realita)
+runs one performance from the command line.
 
 ## Compatibility and license
 

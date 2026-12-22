@@ -13,6 +13,12 @@ uv pip install --python .venv/bin/python -e '.[dev]'
 .venv/bin/python -m pytest tests
 ```
 
+Building the distributions (`uv build`) also needs Node.js 22 or newer with npm:
+the build bundles the Realita media tap in `realita-tap/` into the package. An
+editable install skips that step; to run the Realita performer from a checkout,
+build the bundle once with
+`npm --prefix realita-tap ci && npm --prefix realita-tap run build`.
+
 The tests use local fixtures and require no uRun credentials. Live sessions send audio to the configured endpoint and may incur charges.
 
 The release workflow publishes on `v*` tags; do not create release tags as part of a contribution.

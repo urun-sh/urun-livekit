@@ -2,7 +2,7 @@
 """Join a room as a second participant and record what the performer publishes.
 
 Writes an MP4 and a JSON summary: when the first video frame and first audio
-arrived, when each spoken line started and ended, and the received resolution,
+arrived, when each spoken line started and ended, and the received resolutions,
 frame count and frame rate. The MP4 starts at the first media, however long the
 performer waited in the queue. Environment: LIVEKIT_URL, LIVEKIT_TOKEN.
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
 import json
 import os
 import time
@@ -43,6 +44,8 @@ class Recording:
         self._start: float | None = None
         self.frames = 0
         self.size: tuple[int, int] | None = None
+        # Frames received at each resolution; WebRTC may scale on the way.
+        self.sizes: collections.Counter[str] = collections.Counter()
         self.lines: list[list[float]] = []
         self.flashes: list[list[float]] = []
         self._speaking = False
@@ -70,6 +73,7 @@ class Recording:
         if self.first_video is None:
             self.first_video = at
         self.frames += 1
+        self.sizes[f"{i420.width}x{i420.height}"] += 1
         if self.video is None:
             self.size = (i420.width, i420.height)
             self.video = self.container.add_stream("libx264", rate=24)
@@ -142,7 +146,7 @@ class Recording:
             "first_audio_s": self.first_audio and round(self.first_audio, 3),
             "video_frames": self.frames,
             "video_fps": round((self.frames - 1) / seen, 1) if seen > 0 else None,
-            "video_size": self.size,
+            "video_sizes": dict(self.sizes),
             "spoken_lines_s": self.lines,
         }
         if self.flash_marker:
