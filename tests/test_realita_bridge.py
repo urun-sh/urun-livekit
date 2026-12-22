@@ -199,3 +199,26 @@ async def test_a_session_that_is_never_admitted_is_closed_at_the_deadline():
         await asyncio.wait_for(hub.closed.wait(), 5)
 
     assert hub.received == []
+
+
+@pytest.mark.asyncio
+async def test_no_presence_is_sent_while_queued(monkeypatch):
+    # The hub replays every frame sent before admission into the new session.
+    sent = []
+
+    class Socket:
+        async def send_json(self, event):
+            sent.append(event["type"])
+
+    sleep = asyncio.sleep
+    monkeypatch.setattr("bridge.asyncio.sleep", lambda _: sleep(0))
+    session = HubSession(Socket(), Trace(), {}, lambda _: None)
+    presence = asyncio.create_task(session.presence())
+    for _ in range(20):
+        await sleep(0)
+    assert sent == []
+    session.created.set()
+    for _ in range(20):
+        await sleep(0)
+    presence.cancel()
+    assert "session.presence" in sent

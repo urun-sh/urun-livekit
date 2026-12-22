@@ -389,6 +389,7 @@ class HubSession:
         self._trace = trace
         self._params = params
         self._on_media = on_media
+        self.created = asyncio.Event()
         self.media = asyncio.Event()
 
     async def read(self) -> None:
@@ -404,6 +405,7 @@ class HubSession:
                 )
             elif kind == "session.created":
                 self._trace.mark("session_created")
+                self.created.set()
                 await self._ws.send_json(
                     {"type": "session.update", "session": {"params": self._params}}
                 )
@@ -422,6 +424,8 @@ class HubSession:
         raise BridgeError(f"hub closed the session ({self._ws.close_code})")
 
     async def presence(self) -> None:
+        # The hub replays frames sent while queued into the admitted session.
+        await self.created.wait()
         while True:
             await asyncio.sleep(20)
             await self._ws.send_json({"type": "session.presence"})

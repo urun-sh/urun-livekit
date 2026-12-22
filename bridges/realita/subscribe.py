@@ -2,8 +2,9 @@
 """Join a room as a second participant and record what the performer publishes.
 
 Writes an MP4 and a JSON summary: when the first video frame and first audio
-arrived, when each spoken line started and ended, and the received resolution
-and frame count. Environment: LIVEKIT_URL, LIVEKIT_TOKEN.
+arrived, when each spoken line started and ended, and the received resolution,
+frame count and frame rate. The MP4 starts at the first media, however long the
+performer waited in the queue. Environment: LIVEKIT_URL, LIVEKIT_TOKEN.
 
 With ``--flash-marker`` the summary also carries audio/video skew, for a test
 source that shows a white top-left square exactly while it speaks.
@@ -37,6 +38,9 @@ class Recording:
         self.flash_marker = flash_marker
         self.first_video: float | None = None
         self.first_audio: float | None = None
+        self.last_video = 0.0
+        # The MP4's t=0: when the first media arrived.
+        self._start: float | None = None
         self.frames = 0
         self.size: tuple[int, int] | None = None
         self.lines: list[list[float]] = []
@@ -53,8 +57,14 @@ class Recording:
     def now(self) -> float:
         return time.monotonic() - self.origin
 
+    def _media_time(self, at: float) -> float:
+        if self._start is None:
+            self._start = at
+        return at - self._start
+
     def add_video(self, frame: rtc.VideoFrame) -> None:
-        at = self.now()
+        at = self.last_video = self.now()
+        media_time = self._media_time(at)
         i420 = frame.convert(rtc.VideoBufferType.I420)
         pixels = np.frombuffer(i420.data, np.uint8)
         if self.first_video is None:
@@ -65,7 +75,7 @@ class Recording:
             self.video = self.container.add_stream("libx264", rate=24)
             self.video.width, self.video.height = self.size
             self.video.pix_fmt = "yuv420p"
-            # Frames carry their arrival time in milliseconds.
+            # Frames carry their arrival time in milliseconds after t=0.
             self.video.time_base = self.video.codec_context.time_base = Fraction(1, 1000)
             # zerolatency keeps the encoder from holding frames back until the flush.
             self.video.options = {"preset": "ultrafast", "crf": "28", "tune": "zerolatency"}
@@ -80,21 +90,23 @@ class Recording:
             elif not lit and self._lit:
                 self.flashes[-1].append(round(at, 3))
             self._lit = lit
-        if (i420.width, i420.height) != self.size:
-            return
         image = av.VideoFrame.from_ndarray(
             pixels.reshape(i420.height * 3 // 2, i420.width), format="yuv420p"
         )
-        self._last_video_pts = max(int(at * 1000), self._last_video_pts + 1)
+        if (i420.width, i420.height) != self.size:
+            # WebRTC lowered or raised the resolution on the way.
+            image = image.reformat(*self.size)
+        self._last_video_pts = max(int(media_time * 1000), self._last_video_pts + 1)
         image.pts, image.time_base = self._last_video_pts, Fraction(1, 1000)
         self.container.mux(self.video.encode(image))
 
     def add_audio(self, frame: rtc.AudioFrame) -> None:
         at = self.now()
+        media_time = self._media_time(at)
         pcm = np.frombuffer(frame.data, np.int16)
         if self.first_audio is None:
             self.first_audio = at
-            self._samples = int(at * _RATE)
+            self._samples = int(media_time * _RATE)
         rms = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64))))
         if rms >= _SPEECH_RMS:
             self._silent_since = 0.0
@@ -121,12 +133,15 @@ class Recording:
             self.container.mux(self.audio.encode(early))
         self.container.mux(self.audio.encode(None))
         self.container.close()
+        seen = self.last_video - (self.first_video or 0.0)
         summary: dict[str, object] = {
             # Unix time of t=0; the other times are seconds after it.
             "started_at": round(self.started_at, 3),
+            "recording_starts_s": self._start and round(self._start, 3),
             "first_video_s": self.first_video and round(self.first_video, 3),
             "first_audio_s": self.first_audio and round(self.first_audio, 3),
             "video_frames": self.frames,
+            "video_fps": round((self.frames - 1) / seen, 1) if seen > 0 else None,
             "video_size": self.size,
             "spoken_lines_s": self.lines,
         }
