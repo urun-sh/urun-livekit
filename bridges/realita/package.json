@@ -1,0 +1,16 @@
+{
+  "name": "realita-livekit-bridge-tap",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@urun-sh/core": "0.6.118",
+    "@urun-sh/openai": "0.6.118",
+    "werift": "0.23.0",
+    "ws": "8.18.3",
+    "yjs": "13.6.31"
+  },
+  "devDependencies": {
+    "mediasoup-client": "3.18.0"
+  }
+}

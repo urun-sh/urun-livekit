@@ -13,6 +13,7 @@ src/urun_livekit/examples/
 .pytest_cache/
 .ruff_cache/
 .uv/
+node_modules/
 
 # Local credentials — committed templates may hold placeholder values only.
 .env

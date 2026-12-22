@@ -156,6 +156,12 @@ frame to the last reply sample LiveKit plays.
   these at `INFO`, including position and elapsed wait when supplied.
   `wait_until_ready()` continues to wait for the session to accept audio.
 
+## Video performer
+
+[`bridges/realita`](https://github.com/urun-sh/urun-livekit/tree/main/bridges/realita)
+publishes a Realita video performance into a room as one participant. It runs
+from a repository checkout and is not part of the package.
+
 ## Compatibility and license
 
 - Python 3.12 and 3.13.
