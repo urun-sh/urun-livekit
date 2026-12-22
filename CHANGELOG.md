@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Preview: `urun_livekit.realita.RealitaVoice` makes the Realita performer the
+  voice of a LiveKit `AgentSession`: the session listens and writes the reply,
+  Realita speaks it sentence by sentence, and speaking over it interrupts it.
+  There is no text-to-speech service.
+- `RealitaPerformer.interrupt()` silences the published audio and drops the
+  lines not yet spoken.
+- `python -m urun_livekit.examples.realita.converse` talks with one participant.
+  The `examples` extra now installs `livekit-plugins-openai`.
+
 ## 0.2.0
 
 - Preview: `urun_livekit.realita.RealitaPerformer` puts a Realita video

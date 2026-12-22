@@ -85,13 +85,66 @@ finally:
 The room is yours: the performer publishes into it and never connects or
 disconnects it. `wait_closed()` returns after `aclose()` and raises
 `RealitaError` if the performance fails on its own. A performer runs one
-performance.
+performance. `interrupt()` stops what is being spoken.
+
+## Talk with it
+
+`converse.py` listens to one participant and answers through Realita:
+`urun_livekit.STT` transcribes them, a language model on uRun writes the reply,
+and each sentence goes to Realita as a spoken direction. Realita generates the
+speech from that text, so there is no text-to-speech service.
+
+```sh
+pip install 'urun-livekit[realita,examples]'
+
+python -m urun_livekit.examples.realita.converse \
+  --reference-image performer.png \
+  --prompt "A friendly host in a bright studio, looking at the camera." \
+  --trace trace.json
+```
+
+It takes the same environment as above, listens to the first participant who
+joins (or `--caller IDENTITY`) and never to its own track. It runs until that
+participant leaves or you stop it. Participants should use echo cancellation or
+headphones, as browsers do by default: speech from their speakers that reaches
+their microphone interrupts the reply.
+
+Speaking over a reply interrupts it. The published audio goes silent when the
+agent session takes the interruption, and Realita is told to drop the sentences
+it has not spoken. It takes that on its next chunk, so the picture keeps
+talking a little longer. An interrupted reply is not resumed.
+
+In your own agent, `RealitaVoice` is the session's audio output and its
+`tts_node`:
+
+```python
+from livekit.agents import Agent, AgentSession, room_io
+from urun_livekit.realita import RealitaPerformer, RealitaVoice
+
+voice = RealitaVoice(performer)  # performer already started
+
+
+class Host(Agent):
+    def tts_node(self, text, model_settings):
+        return voice.tts_node(text)
+
+
+session = AgentSession(stt=..., llm=..., vad=...)
+session.output.audio = voice
+await session.start(
+    Host(instructions="..."),
+    room=room,
+    # Synchronised transcription would follow the silent frames.
+    room_options=room_io.RoomOptions(
+        audio_output=False,
+        text_output=room_io.TextOutputOptions(sync_transcription=False),
+    ),
+)
+```
 
 ## Limits
 
 - It is a preview: the API can change between releases.
-- It speaks fixed lines. It does not listen to the room, hold a conversation or
-  support interruption.
 - It is verified against a live Realita performance at the default 1920x1080
   and at 1344x768 (`params={"vsr": False}`). One live 1080p run, on a 2 vCPU
   machine, froze the picture for 3 s. Loss handling is since checked by
@@ -104,21 +157,13 @@ performance.
   recovery time drops pictures.
 - Realita can repeat the end of a line. The performer publishes the performance
   as it arrives and does not correct it.
-- A line's end is detected from 1.2 s of silence in the received audio.
+- A line's end is detected from 1.2 s of silence in the received audio. A
+  reply of several sentences also ends only once enough speech has been heard
+  for its words, or after 4 s of silence.
+- After an interruption, the chat history keeps as many words as 2.5 words a
+  second puts before it; it is an estimate, not what was heard.
 - Video is decoded and re-encoded in software on the machine that runs it.
 
-## Toward conversation
-
-Realita generates speech itself from the text of a direction, so a voice agent
-does not need a separate text-to-speech service:
-
-1. Transcribe participants in the agent process (`urun_livekit.STT`).
-2. Send the language model's reply sentence by sentence as `speak` directions on
-   the open session.
-3. On interruption, append a direction with `replace: true` to discard queued
-   lines. Speech already generated still plays; how long that takes has to be
-   measured on a live performance.
-
 An agent that brings its own voice needs Realita's audio-driven mode
-(`input_audio_buffer.append`) instead, which is a different input path with its
-own latency to measure.
+(`input_audio_buffer.append`), which is a different input path; the performer
+does not support it.

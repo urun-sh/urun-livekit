@@ -9,5 +9,6 @@ be on ``PATH``.
 """
 
 from ._performer import DEFAULT_MODEL, RealitaError, RealitaPerformer
+from ._voice import RealitaVoice
 
-__all__ = ["DEFAULT_MODEL", "RealitaError", "RealitaPerformer"]
+__all__ = ["DEFAULT_MODEL", "RealitaError", "RealitaPerformer", "RealitaVoice"]

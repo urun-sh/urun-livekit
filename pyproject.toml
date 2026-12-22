@@ -39,9 +39,11 @@ Issues = "https://github.com/urun-sh/urun-livekit/issues"
 Changelog = "https://github.com/urun-sh/urun-livekit/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
-# Everything the shipped native-room example needs beyond the base install;
-# only its console mode (local microphone and speakers) uses sounddevice.
+# What the shipped examples need beyond the base install: the native-room
+# console mode (local microphone and speakers) uses sounddevice, and the Realita
+# conversation reads its language model through LiveKit's OpenAI plugin.
 examples = [
+    "livekit-plugins-openai==1.8.13",
     "sounddevice>=0.5",
 ]
 # The Realita performer preview (urun_livekit.realita). It also needs Node.js
