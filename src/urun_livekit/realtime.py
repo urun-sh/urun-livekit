@@ -729,7 +729,17 @@ class RealtimeSession(llm.RealtimeSession):
 
     def _handle_event(self, event: dict) -> None:
         kind = event.get("type")
-        if kind == "session.queued" or kind == "conversation.created":
+        if kind == "session.queued":
+            details = []
+            position = event.get("position")
+            waited = event.get("waited_ms")
+            if type(position) is int and position >= 0:
+                details.append(f"position {position}")
+            if type(waited) is int and waited >= 0:
+                details.append(f"waited {waited // 1000}s")
+            detail = ", ".join(details)
+            logger.info("Waiting for uRun voice capacity%s", f" ({detail})" if detail else "")
+        elif kind == "conversation.created":
             logger.debug(f"uRun realtime voice session event: {kind}")
         elif kind == "session.created":
             if self._session_update_event() is None:

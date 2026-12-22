@@ -152,8 +152,9 @@ frame to the last reply sample LiveKit plays.
   never played, while the chat history can end earlier, at the last text
   streamed before the cut. Neither is guaranteed to match the audio.
 - A new session can wait for capacity before it starts. While it waits, the
-  server sends only `session.queued` events. With four sessions opened at
-  once, the third waited 3 s and the fourth 14 s.
+  server sends `session.queued` events. The `urun_livekit` logger reports
+  these at `INFO`, including position and elapsed wait when supplied.
+  `wait_until_ready()` continues to wait for the session to accept audio.
 
 ## Compatibility and license
 

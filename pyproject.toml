@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "urun-livekit"
-version = "0.1.6"
+version = "0.1.7"
 description = "uRun realtime voice models and streaming speech-to-text for LiveKit Agents"
 readme = "README.md"
 license = "BSD-2-Clause"

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.7
 
 - The session sends caller audio in 20 ms appends instead of 100 ms. The
   server sees the start of a barge-in up to 80 ms sooner.
@@ -13,6 +13,8 @@
   `input_audio_buffer.speech_started` and cancels the reply itself.
 - README: the barge-in stop time is now the measured value, 0.33 s median and
   0.36 s at the 95th percentile, replacing "about 0.2 s".
+- The session logs `session.queued` at `INFO` on the `urun_livekit` logger,
+  with the queue position and elapsed wait when the server supplies them.
 
 ## 0.1.6
 
