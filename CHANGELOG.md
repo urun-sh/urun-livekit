@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0
+
+- Preview: `urun_livekit.realita.RealitaPerformer` puts a Realita video
+  performance into a LiveKit room you connect, with `start`, `say`,
+  `wait_closed`, `aclose` and `report`. It speaks fixed lines: no conversation
+  and no interruption. Install it with `urun-livekit[realita]`; it needs
+  Node.js 22 or newer on `PATH`, and says so when `start` cannot find it.
+- The wheel carries the performer's receive-only media tap as one bundled
+  JavaScript file, with the bundled packages' licenses; there is nothing to
+  `npm install`.
+- `python -m urun_livekit.examples.realita` replaces the repository-only
+  `bridges/realita` program, which is removed.
+- The base install's dependencies are unchanged.
+
 ## 0.1.7
 
 - The session sends caller audio in 20 ms appends instead of 100 ms. The

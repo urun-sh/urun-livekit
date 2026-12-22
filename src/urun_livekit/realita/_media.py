@@ -89,7 +89,11 @@ class H264Assembler:
             current = self._pending.pop(self._next, None)
             if current is None:
                 if self._gap_since is None:
-                    self._gap_since = self._newest
+                    # Measured from the packet after the gap, not from now:
+                    # gaps queued behind one another are waited for together,
+                    # not in turn, and a keyframe behind them is not held back.
+                    following = min(self._pending, key=lambda s: _delta(s, self._next or 0, 16))
+                    self._gap_since = self._pending[following].timestamp
                 if _delta(self._newest, self._gap_since, 32) <= self._window:
                     break
                 self._gap_since = None
@@ -117,13 +121,14 @@ class H264Assembler:
             self._keyframe = True
 
     def _consume(self, packet: RtpPacket) -> AccessUnit | None:
+        payload = packet.payload
+        if not payload:
+            # A padding-only packet belongs to no picture.
+            return None
         if self._timestamp is not None and packet.timestamp != self._timestamp:
             # The previous picture never got its marker packet.
             self._drop()
         self._timestamp = packet.timestamp
-        payload = packet.payload
-        if not payload:
-            return None
         kind = payload[0] & 0x1F
         if kind == _STAP_A:
             offset = 1
