@@ -156,8 +156,8 @@ soon as your process hears the caller, give the session a `vad` and call
 `session.interrupt()` when `user_state_changed` reports `speaking`, as
 `interrupt_on_speech` in `converse.py` does.
 
-A session with its own STT and LLM instead of a realtime model works too, and
-needs no `tts`.
+A session with its own STT and LLM instead of a realtime model works too; it
+needs `tts=voice.tts` only for `session.say()`.
 
 ## Limits
 

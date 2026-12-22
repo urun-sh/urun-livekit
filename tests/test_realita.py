@@ -635,6 +635,7 @@ async def test_a_text_only_voice_agent_reply_is_spoken_by_realita_and_interrupte
                 await until(lambda: len(directions(hub)) == 3)
                 assert directions(hub)[-1] == {"replace": True, "plan": [{"speech": "silent"}]}
         finally:
+            await model.aclose()
             await asyncio.wait_for(show.aclose(), 10)
 
 
@@ -665,7 +666,7 @@ class VADStreamOnCue(vad.VADStream):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("warmup", "interrupted"), [(None, True), (60.0, False)])
+@pytest.mark.parametrize(("warmup", "interrupted"), [(None, True), (0.5, True), (60.0, False)])
 async def test_the_converse_example_interrupts_before_the_voice_agent_hears(
     tap, warmup, interrupted
 ):
@@ -705,6 +706,40 @@ async def test_the_converse_example_interrupts_before_the_voice_agent_hears(
                     await asyncio.sleep(0.2)
                     assert not replies[0].interrupted
                     assert len(directions(hub)) == 2
+        finally:
+            await model.aclose()
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_drops_a_line_waiting_for_the_one_before_it(tap):
+    async with Hub() as hub:
+        show = performer(hub)
+        await asyncio.wait_for(show.start(Room()), 10)
+        try:
+            lines = [asyncio.create_task(show.say(text)) for text in ("One.", "Two.")]
+            await until(lambda: directions(hub))
+            await show.interrupt()
+            await asyncio.wait_for(asyncio.gather(*lines), 10)
+            await until(lambda: len(directions(hub)) == 2)
+            assert [d["plan"][0].get("say") for d in directions(hub)] == ["One.", None]
+        finally:
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+@pytest.mark.asyncio
+async def test_say_returns_only_once_the_room_has_heard_the_line(tap):
+    async with Hub() as hub:
+        show = performer(hub, playout_delay=1.6)
+        await asyncio.wait_for(show.start(Room()), 10)
+        try:
+            line = asyncio.create_task(show.say("One."))
+            await until(lambda: directions(hub))
+            tap.instances[0].speak()
+            # 1.6 s until the room hears it start, 0.4 s more of its tail.
+            await asyncio.sleep(1.8)
+            assert not line.done()
+            await asyncio.wait_for(line, 10)
         finally:
             await asyncio.wait_for(show.aclose(), 10)
 

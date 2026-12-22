@@ -71,7 +71,7 @@ class RealitaVoice(io.AudioOutput):
             ),
         )
 
-    A session with its own STT and LLM needs no ``tts``.
+    A session with its own STT and LLM needs ``tts`` only for ``session.say()``.
 
     Keep transcription synchronisation off: the session would pace the text by
     the silent frames and record all of an interrupted reply.

@@ -691,11 +691,14 @@ class RealitaPerformer:
         """Speak ``line`` and return when it has been spoken or interrupted.
 
         Lines are spoken one at a time, in the order of the calls. The end of a
-        line is 1.2 s of silence in the received audio. Raises
-        :class:`RealitaError` if the performance has ended or the line was not
-        spoken within ``speech_timeout``.
+        line is 1.2 s of silence in the received audio, or ``playout_delay`` if
+        that is longer. Raises :class:`RealitaError` if the performance has
+        ended or the line was not spoken within ``speech_timeout``.
         """
+        cuts = self._speech.cuts
         async with self._speaking:
+            if self._speech.cuts != cuts:
+                return  # interrupted while waiting for the line before it
             sent = await self._queue(line)
             await self._started(sent)
             await self._spoken(sent)
@@ -738,9 +741,12 @@ class RealitaPerformer:
         return sent
 
     async def _started(self, sent: tuple[int, int]) -> None:
-        """Return once speech is heard, or the line is interrupted."""
+        """Return once the room hears speech, or the line is interrupted."""
         if not self._speech.speaking and self._speech.cuts == sent[1]:
             await self._while_running(self._speech.started.wait(), "the line did not start")
+        if self._speech.cuts == sent[1]:
+            # Received audio is published ``playout_delay`` later.
+            await asyncio.sleep(self._playout_delay)
 
     async def _spoken(
         self, sent: tuple[int, int], length: float = 0.0, at_least: int = 0
@@ -763,6 +769,8 @@ class RealitaPerformer:
             elif speech.voiced < at_least and time.monotonic() - speech.last_voice < _LINES_GAP:
                 await asyncio.sleep(0.05)  # between two of the queued lines
             else:
+                # The room is still hearing what the silence has not covered.
+                await asyncio.sleep(max(0.0, self._playout_delay - _SPEECH_GAP))
                 return
 
     async def wait_closed(self) -> None:

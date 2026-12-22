@@ -28,6 +28,7 @@ from pathlib import Path
 
 from livekit import rtc
 from livekit.agents import NOT_GIVEN, Agent, AgentSession, inference, room_io, utils
+from livekit.agents.job import DEFAULT_PARTICIPANT_KINDS
 
 from urun_livekit import DEFAULT_BASE_URL, RealtimeModel
 from urun_livekit.realita import DEFAULT_MODEL, RealitaError, RealitaPerformer, RealitaVoice
@@ -55,14 +56,23 @@ def interrupt_on_speech(session: AgentSession) -> None:
     ``speech_started`` alone, which the voice agent can send seconds into the
     caller's speech. The VAD hears only the caller's track; their client has to
     keep Realita's voice out of it. As with LiveKit's own interruptions,
-    nothing is cut while echo cancellation settles on the first reply.
+    nothing is cut while echo cancellation settles on the first reply; a caller
+    still speaking once it has settled cuts it then.
     """
     settled = 0.0
+
+    def still_speaking() -> None:
+        if session.user_state == "speaking":
+            session.interrupt()
 
     def agent_state(ev) -> None:
         nonlocal settled
         if ev.new_state == "speaking" and not settled:
-            settled = time.monotonic() + (session.options.aec_warmup_duration or 0.0)
+            warmup = session.options.aec_warmup_duration or 0.0
+            settled = time.monotonic() + warmup
+            if warmup:
+                # For a caller who began during the warm-up and is still at it.
+                asyncio.get_running_loop().call_later(warmup, still_speaking)
 
     def user_state(ev) -> None:
         if ev.new_state == "speaking" and time.monotonic() >= settled:
@@ -90,8 +100,9 @@ async def run(args: argparse.Namespace) -> None:
     voice = RealitaVoice(performer)
     # The voice agent replies in text only: Realita is the only voice. The VAD
     # here only interrupts; the voice agent still ends the caller's turns.
+    model = RealtimeModel(api_key=key, base_url=args.base_url, modalities=["text"])
     session = AgentSession(
-        llm=RealtimeModel(api_key=key, base_url=args.base_url, modalities=["text"]),
+        llm=model,
         tts=voice.tts,
         vad=inference.VAD(model="silero", min_speech_duration=0.2),
     )
@@ -117,8 +128,18 @@ async def run(args: argparse.Namespace) -> None:
     session.on("conversation_item_added", heard)
     closed: asyncio.Future = asyncio.get_running_loop().create_future()
     session.on("close", lambda ev: closed.done() or closed.set_result(ev.error))
+    caller: str | None = None
+
+    def left(participant: rtc.RemoteParticipant) -> None:
+        # The session closes only when a caller hangs up; one whose connection
+        # is lost must not keep the Realita seat either. A second join under
+        # the same identity replaces the first, and is not leaving.
+        replaced = participant.disconnect_reason == rtc.DisconnectReason.DUPLICATE_IDENTITY
+        if participant.identity == caller and not replaced and not closed.done():
+            closed.set_result(None)
 
     room = rtc.Room()
+    room.on("participant_disconnected", left)
     await room.connect(url, token)
     try:
         await performer.start(room)
@@ -140,7 +161,11 @@ async def run(args: argparse.Namespace) -> None:
         performing = asyncio.ensure_future(performer.wait_closed())
 
         async def listening() -> None:
-            await utils.wait_for_participant(room, identity=args.caller)
+            nonlocal caller
+            participant = await utils.wait_for_participant(
+                room, identity=args.caller, kind=DEFAULT_PARTICIPANT_KINDS
+            )
+            caller = participant.identity
             await host.realtime_llm_session.wait_until_ready()
 
         ready = asyncio.ensure_future(listening())
@@ -163,6 +188,7 @@ async def run(args: argparse.Namespace) -> None:
             performing.cancel()
     finally:
         await session.aclose()
+        await model.aclose()
         await performer.aclose()
         if args.trace:
             report = {**performer.report(), "conversation": events}
