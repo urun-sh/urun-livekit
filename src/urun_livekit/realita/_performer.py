@@ -698,8 +698,16 @@ class RealitaPerformer:
     async def _run(self, room: rtc.Room) -> None:
         try:
             await self._perform(room)
+        except aiohttp.WSServerHandshakeError as error:
+            # The exception carries the request headers, the API key among
+            # them, so neither it nor its repr is passed on.
+            reason = f"the hub refused the connection ({error.status}: {error.message})"
+            self._trace.mark("failed", reason=reason)
+            raise RealitaError(reason) from None
         except Exception as error:
-            reason = str(error) if isinstance(error, RealitaError) else repr(error)
+            reason = str(error)
+            if not isinstance(error, RealitaError):
+                reason = f"{type(error).__name__}: {reason}"
             self._trace.mark("failed", reason=reason)
             if isinstance(error, RealitaError):
                 raise

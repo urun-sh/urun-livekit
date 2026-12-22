@@ -93,7 +93,9 @@ performance.
 - It speaks fixed lines. It does not listen to the room, hold a conversation or
   support interruption.
 - It is verified against a live Realita performance at the default 1920x1080
-  and at 1344x768 (`params={"vsr": False}`).
+  and at 1344x768 (`params={"vsr": False}`). One live 1080p run, on a 2 vCPU
+  machine, froze the picture for 3 s. Loss handling is since checked by
+  replaying captured media, not by another live 1080p run.
 - A video packet that is lost and not retransmitted within `playout_delay`
   freezes the picture until the next keyframe.
 - It needs Node.js 22 or newer.

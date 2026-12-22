@@ -121,13 +121,14 @@ class H264Assembler:
             self._keyframe = True
 
     def _consume(self, packet: RtpPacket) -> AccessUnit | None:
+        payload = packet.payload
+        if not payload:
+            # A padding-only packet belongs to no picture.
+            return None
         if self._timestamp is not None and packet.timestamp != self._timestamp:
             # The previous picture never got its marker packet.
             self._drop()
         self._timestamp = packet.timestamp
-        payload = packet.payload
-        if not payload:
-            return None
         kind = payload[0] & 0x1F
         if kind == _STAP_A:
             offset = 1

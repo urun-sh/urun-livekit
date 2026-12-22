@@ -177,7 +177,8 @@ await performer.aclose()  # ends the session and frees its seat
 
 Limits: it is a preview whose API can change; it speaks fixed lines and does not
 listen, converse or support interruption. It is verified live at 1920x1080
-(Realita's default) and at 1344x768 (`params={"vsr": False}`). The
+(Realita's default) and at 1344x768 (`params={"vsr": False}`); one live 1080p
+run, on a 2 vCPU machine, froze the picture for 3 s. The
 [example](https://github.com/urun-sh/urun-livekit/tree/main/examples/realita)
 runs one performance from the command line.
 

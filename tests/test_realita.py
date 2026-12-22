@@ -104,8 +104,9 @@ def test_sender_reports_put_both_tracks_on_one_timeline():
 class Hub:
     """A local hub: admits the session and records what the client sends."""
 
-    def __init__(self, admit=True):
+    def __init__(self, admit=True, refuse=None):
         self.admit = admit
+        self.refuse = refuse
         self.received = []
         self.authorization = None
         self.connections = 0
@@ -128,6 +129,9 @@ class Hub:
         await self._runner.cleanup()
 
     async def _serve(self, request):
+        if self.refuse:
+            self.connections += 1
+            return web.Response(status=self.refuse)
         ws = self.ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.connections += 1
@@ -340,6 +344,32 @@ async def test_without_node_22_start_says_so_and_does_not_dial(tmp_path, version
             await asyncio.wait_for(show.start(Room()), 10)
 
     assert hub.connections == 0
+
+
+@pytest.mark.asyncio
+async def test_a_refused_connection_does_not_disclose_the_api_key(tap, caplog):
+    caplog.set_level("DEBUG", logger="urun_livekit")
+    async with Hub(refuse=401) as hub:
+        show = performer(hub, api_key="secret-key")
+        with pytest.raises(RealitaError, match="refused the connection.*401") as raised:
+            await asyncio.wait_for(show.start(Room()), 10)
+
+    assert hub.connections == 1
+    errors, error = [], raised.value
+    while error is not None:
+        errors.append(repr(error))
+        error = error.__cause__
+    for text in (*errors, str(raised.value), json.dumps(show.report()), caplog.text):
+        assert "secret-key" not in text
+
+
+def test_a_padding_packet_between_pictures_is_not_a_loss():
+    assembler = H264Assembler()
+    assert push_all(assembler, keyframe(0, 0))
+
+    assert assembler.push(rtp(4, 1800, b"")) == []
+    assert assembler.push(rtp(5, 3750, SLICE, marker=True))
+    assert assembler.losses == 0
 
 
 @pytest.mark.asyncio
