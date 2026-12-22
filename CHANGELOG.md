@@ -12,7 +12,9 @@
 - `RealitaPerformer.interrupt()` silences the published audio and drops the
   lines not yet spoken.
 - `python -m urun_livekit.examples.realita.converse` talks with one participant
-  through the voice agent.
+  through the voice agent. It interrupts a reply as soon as its own voice
+  activity detector hears the caller, without waiting for the voice agent's
+  `speech_started`.
 
 ## 0.2.0
 

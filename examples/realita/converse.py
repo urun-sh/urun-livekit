@@ -6,7 +6,7 @@
 
 One participant speaks; uRun's voice agent hears them, ends their turn and
 writes the reply as text, and Realita speaks it. Speaking over the reply
-interrupts it.
+interrupts it, as soon as this process hears the speech start.
 
 Environment: URUN_API_KEY, LIVEKIT_URL, LIVEKIT_TOKEN (a short-lived token for
 one room that may publish; this program never needs the LiveKit API secret).
@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 from livekit import rtc
-from livekit.agents import NOT_GIVEN, Agent, AgentSession, room_io, utils
+from livekit.agents import NOT_GIVEN, Agent, AgentSession, inference, room_io, utils
 
 from urun_livekit import DEFAULT_BASE_URL, RealtimeModel
 from urun_livekit.realita import DEFAULT_MODEL, RealitaError, RealitaPerformer, RealitaVoice
@@ -48,6 +48,30 @@ class Host(Agent):
         return self._voice.tts_node(text)
 
 
+def interrupt_on_speech(session: AgentSession) -> None:
+    """Stop the reply when the session's VAD hears the caller start to speak.
+
+    With a realtime model that detects turns, LiveKit interrupts on the model's
+    ``speech_started`` alone, which the voice agent can send seconds into the
+    caller's speech. The VAD hears only the caller's track; their client has to
+    keep Realita's voice out of it. As with LiveKit's own interruptions,
+    nothing is cut while echo cancellation settles on the first reply.
+    """
+    settled = 0.0
+
+    def agent_state(ev) -> None:
+        nonlocal settled
+        if ev.new_state == "speaking" and not settled:
+            settled = time.monotonic() + (session.options.aec_warmup_duration or 0.0)
+
+    def user_state(ev) -> None:
+        if ev.new_state == "speaking" and time.monotonic() >= settled:
+            session.interrupt()
+
+    session.on("agent_state_changed", agent_state)
+    session.on("user_state_changed", user_state)
+
+
 async def run(args: argparse.Namespace) -> None:
     url, token = os.environ.get("LIVEKIT_URL"), os.environ.get("LIVEKIT_TOKEN")
     key = os.environ.get("URUN_API_KEY")
@@ -64,12 +88,15 @@ async def run(args: argparse.Namespace) -> None:
         node=args.node,
     )
     voice = RealitaVoice(performer)
-    # The voice agent replies in text only: Realita is the only voice.
+    # The voice agent replies in text only: Realita is the only voice. The VAD
+    # here only interrupts; the voice agent still ends the caller's turns.
     session = AgentSession(
         llm=RealtimeModel(api_key=key, base_url=args.base_url, modalities=["text"]),
         tts=voice.tts,
+        vad=inference.VAD(model="silero", min_speech_duration=0.2),
     )
     session.output.audio = voice
+    interrupt_on_speech(session)
     events: list[dict[str, object]] = []
 
     def record(event: str, **fields: object) -> None:

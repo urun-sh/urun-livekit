@@ -8,7 +8,8 @@ import time
 import numpy as np
 import pytest
 from aiohttp import web
-from livekit.agents import Agent, AgentSession, APIConnectOptions, llm
+from examples.realita.converse import interrupt_on_speech
+from livekit.agents import Agent, AgentSession, APIConnectOptions, llm, vad
 
 from urun_livekit import RealtimeModel
 from urun_livekit.realita import RealitaError, RealitaPerformer, RealitaVoice, _performer
@@ -633,6 +634,77 @@ async def test_a_text_only_voice_agent_reply_is_spoken_by_realita_and_interrupte
                 assert replies[0].interrupted
                 await until(lambda: len(directions(hub)) == 3)
                 assert directions(hub)[-1] == {"replace": True, "plan": [{"speech": "silent"}]}
+        finally:
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+class VADOnCue(vad.VAD):
+    """Hears the caller start to speak when the test says so."""
+
+    def __init__(self):
+        super().__init__(capabilities=vad.VADCapabilities(update_interval=0.1))
+        self.cue = asyncio.Event()
+
+    def stream(self):
+        return VADStreamOnCue(self)
+
+
+class VADStreamOnCue(vad.VADStream):
+    async def _main_task(self):
+        await self._vad.cue.wait()
+        self._event_ch.send_nowait(
+            vad.VADEvent(
+                type=vad.VADEventType.START_OF_SPEECH,
+                samples_index=0,
+                timestamp=0.0,
+                speech_duration=0.2,
+                silence_duration=0.0,
+            )
+        )
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("warmup", "interrupted"), [(None, True), (60.0, False)])
+async def test_the_converse_example_interrupts_before_the_voice_agent_hears(
+    tap, warmup, interrupted
+):
+    async with Hub() as hub, VoiceAgent() as brain:
+        show = performer(hub)
+        await asyncio.wait_for(show.start(Room()), 10)
+        leg = tap.instances[0]
+        try:
+            voice = RealitaVoice(show)
+            model = RealtimeModel(api_key="k", base_url=brain.base_url, modalities=["text"])
+            local = VADOnCue()
+            async with AgentSession(
+                llm=model, tts=voice.tts, vad=local, aec_warmup_duration=warmup
+            ) as session:
+                interrupt_on_speech(session)
+                session.output.audio = voice
+                replies, states, users = [], [], []
+                session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+                session.on("agent_state_changed", lambda ev: states.append(ev.new_state))
+                session.on("user_state_changed", lambda ev: users.append(ev.new_state))
+                await asyncio.wait_for(session.start(Voiced(voice)), 10)
+                await until(lambda: brain.received)
+
+                await brain.reply(REPLY)
+                await until(lambda: len(directions(hub)) == 2)
+                leg.speech.push(np.full(960, 4000, np.int16), 0.0)
+                await until(lambda: "speaking" in states)
+
+                # The voice agent never sends speech_started here.
+                local.cue.set()
+                await until(lambda: "speaking" in users)
+                if interrupted:
+                    await until(lambda: len(directions(hub)) == 3)
+                    assert replies[0].interrupted
+                    assert directions(hub)[-1]["replace"]
+                else:
+                    await asyncio.sleep(0.2)
+                    assert not replies[0].interrupted
+                    assert len(directions(hub)) == 2
         finally:
             await asyncio.wait_for(show.aclose(), 10)
 

@@ -110,10 +110,16 @@ participant leaves or you stop it. Participants should use echo cancellation or
 headphones, as browsers do by default: speech from their speakers that reaches
 their microphone interrupts the reply.
 
-Speaking over a reply interrupts it. The voice agent reports the caller's speech
-onset, the published audio goes silent, and Realita is told to drop the
-sentences it has not spoken. It takes that on its next chunk, so the picture
-keeps talking a little longer. An interrupted reply is not resumed.
+Speaking over a reply interrupts it: the published audio goes silent and Realita
+is told to drop the sentences it has not spoken. It takes that on its next
+chunk, so the picture keeps talking a little longer. An interrupted reply is not
+resumed.
+
+`converse.py` interrupts when its own voice activity detector (Silero, on the
+caller's track) hears speech start. The voice agent also reports
+`speech_started`, but that can arrive several seconds into the caller's speech,
+and with a realtime model that detects turns LiveKit acts on nothing else. A
+noise the detector takes for speech also cuts the reply.
 
 In your own agent, `RealitaVoice` is the session's audio output and its
 `tts_node`, and `RealtimeModel(modalities=["text"])` makes the voice agent reply
@@ -144,6 +150,11 @@ await session.start(
     ),
 )
 ```
+
+This session interrupts on the model's `speech_started` alone. To interrupt as
+soon as your process hears the caller, give the session a `vad` and call
+`session.interrupt()` when `user_state_changed` reports `speaking`, as
+`interrupt_on_speech` in `converse.py` does.
 
 A session with its own STT and LLM instead of a realtime model works too, and
 needs no `tts`.
