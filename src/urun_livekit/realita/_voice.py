@@ -13,7 +13,7 @@ import time
 from collections.abc import AsyncIterable
 
 from livekit import rtc
-from livekit.agents import tokenize
+from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, tokenize, tts
 from livekit.agents.voice import io
 
 from ._performer import RealitaError, RealitaPerformer
@@ -32,12 +32,28 @@ _FASTEST_WORDS_PER_SECOND = 4.0
 _FPS = 50
 
 
+class _NoSynthesis(tts.TTS):
+    """Stands in for a TTS: an ``AgentSession`` asks for one before it gives a
+    realtime model's text to ``tts_node``."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            capabilities=tts.TTSCapabilities(streaming=True), sample_rate=48000, num_channels=1
+        )
+
+    def synthesize(
+        self, text: str, *, conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS
+    ) -> tts.ChunkedStream:
+        raise NotImplementedError("Realita speaks the text: use RealitaVoice.tts_node")
+
+
 class RealitaVoice(io.AudioOutput):
     """Speaks an ``AgentSession``'s replies with a :class:`RealitaPerformer`.
 
-    Realita generates the speech from the reply's text, so the session has no
-    TTS. Give the voice to the session as its audio output, and use it as the
-    agent's ``tts_node``::
+    Realita generates the speech from the reply's text, so nothing synthesizes
+    it. Give the voice to the session as its audio output, and use it as the
+    agent's ``tts_node``. With uRun's voice agent hearing the caller and
+    writing the replies::
 
         voice = RealitaVoice(performer)
 
@@ -45,7 +61,7 @@ class RealitaVoice(io.AudioOutput):
             def tts_node(self, text, model_settings):
                 return voice.tts_node(text)
 
-        session = AgentSession(stt=..., llm=..., vad=...)
+        session = AgentSession(llm=RealtimeModel(modalities=["text"]), tts=voice.tts)
         session.output.audio = voice
         await session.start(
             Host(instructions="..."), room=room,
@@ -54,6 +70,8 @@ class RealitaVoice(io.AudioOutput):
                 text_output=TextOutputOptions(sync_transcription=False),
             ),
         )
+
+    A session with its own STT and LLM needs no ``tts``.
 
     Keep transcription synchronisation off: the session would pace the text by
     the silent frames and record all of an interrupted reply.
@@ -67,6 +85,8 @@ class RealitaVoice(io.AudioOutput):
 
     def __init__(self, performer: RealitaPerformer) -> None:
         super().__init__(label="Realita", capabilities=io.AudioOutputCapabilities(pause=False))
+        self.tts: tts.TTS = _NoSynthesis()
+        """The ``tts`` of a session whose realtime model replies in text."""
         self._performer = performer
         # The reply being spoken: its words, how long they should take, what
         # to wait for, and whether all of it has been sent.

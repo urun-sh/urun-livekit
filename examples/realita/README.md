@@ -89,13 +89,14 @@ performance. `interrupt()` stops what is being spoken.
 
 ## Talk with it
 
-`converse.py` listens to one participant and answers through Realita:
-`urun_livekit.STT` transcribes them, a language model on uRun writes the reply,
-and each sentence goes to Realita as a spoken direction. Realita generates the
-speech from that text, so there is no text-to-speech service.
+`converse.py` listens to one participant and answers through Realita. uRun's
+voice agent (the `voice-agent` realtime session) hears them, detects the end of
+their turn and writes the reply as text; each sentence goes to Realita as a
+spoken direction. Realita generates the speech from that text, so it is the only
+voice.
 
 ```sh
-pip install 'urun-livekit[realita,examples]'
+pip install 'urun-livekit[realita]'
 
 python -m urun_livekit.examples.realita.converse \
   --reference-image performer.png \
@@ -109,16 +110,18 @@ participant leaves or you stop it. Participants should use echo cancellation or
 headphones, as browsers do by default: speech from their speakers that reaches
 their microphone interrupts the reply.
 
-Speaking over a reply interrupts it. The published audio goes silent when the
-agent session takes the interruption, and Realita is told to drop the sentences
-it has not spoken. It takes that on its next chunk, so the picture keeps
-talking a little longer. An interrupted reply is not resumed.
+Speaking over a reply interrupts it. The voice agent reports the caller's speech
+onset, the published audio goes silent, and Realita is told to drop the
+sentences it has not spoken. It takes that on its next chunk, so the picture
+keeps talking a little longer. An interrupted reply is not resumed.
 
 In your own agent, `RealitaVoice` is the session's audio output and its
-`tts_node`:
+`tts_node`, and `RealtimeModel(modalities=["text"])` makes the voice agent reply
+in text:
 
 ```python
 from livekit.agents import Agent, AgentSession, room_io
+from urun_livekit import RealtimeModel
 from urun_livekit.realita import RealitaPerformer, RealitaVoice
 
 voice = RealitaVoice(performer)  # performer already started
@@ -129,7 +132,7 @@ class Host(Agent):
         return voice.tts_node(text)
 
 
-session = AgentSession(stt=..., llm=..., vad=...)
+session = AgentSession(llm=RealtimeModel(modalities=["text"]), tts=voice.tts)
 session.output.audio = voice
 await session.start(
     Host(instructions="..."),
@@ -141,6 +144,9 @@ await session.start(
     ),
 )
 ```
+
+A session with its own STT and LLM instead of a realtime model works too, and
+needs no `tts`.
 
 ## Limits
 
@@ -162,6 +168,11 @@ await session.start(
   for its words, or after 4 s of silence.
 - After an interruption, the chat history keeps as many words as 2.5 words a
   second puts before it; it is an estimate, not what was heard.
+- The voice agent does not know what Realita has said aloud. Its own history
+  keeps the whole text of an interrupted reply, and it cannot recognise an echo
+  of Realita's voice: the caller's client has to cancel it.
+- LiveKit's AEC warm-up (`aec_warmup_duration`, 3 s by default) applies to the
+  first reply: the caller cannot interrupt during it.
 - Video is decoded and re-encoded in software on the machine that runs it.
 
 An agent that brings its own voice needs Realita's audio-driven mode

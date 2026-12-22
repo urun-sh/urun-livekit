@@ -4,14 +4,14 @@
 
 """Talk with a Realita performer in a LiveKit room.
 
-One participant speaks; the agent transcribes them with uRun's speech-to-text,
-a language model on uRun writes the reply and Realita speaks it. Speaking over
-the reply interrupts it.
+One participant speaks; uRun's voice agent hears them, ends their turn and
+writes the reply as text, and Realita speaks it. Speaking over the reply
+interrupts it.
 
 Environment: URUN_API_KEY, LIVEKIT_URL, LIVEKIT_TOKEN (a short-lived token for
 one room that may publish; this program never needs the LiveKit API secret).
 
-Needs ``pip install 'urun-livekit[realita,examples]'``.
+Needs ``pip install 'urun-livekit[realita]'``.
 """
 
 from __future__ import annotations
@@ -27,17 +27,15 @@ import time
 from pathlib import Path
 
 from livekit import rtc
-from livekit.agents import NOT_GIVEN, Agent, AgentSession, inference, room_io
-from livekit.plugins import openai
+from livekit.agents import NOT_GIVEN, Agent, AgentSession, room_io, utils
 
-from urun_livekit import DEFAULT_BASE_URL, STT
-from urun_livekit import DEFAULT_MODEL as DEFAULT_STT
+from urun_livekit import DEFAULT_BASE_URL, RealtimeModel
 from urun_livekit.realita import DEFAULT_MODEL, RealitaError, RealitaPerformer, RealitaVoice
 
-DEFAULT_LLM = "qwen3.8-27b:nvfp4"
+GREETING = "Hello, I am listening."
 INSTRUCTIONS = (
-    "You are on a video call. Your words are spoken aloud as you write them, so "
-    "answer in one or two short sentences of plain spoken English."
+    "You are on a video call. Your words are spoken aloud, so answer in one or "
+    "two short sentences of plain spoken English."
 )
 
 
@@ -66,18 +64,10 @@ async def run(args: argparse.Namespace) -> None:
         node=args.node,
     )
     voice = RealitaVoice(performer)
-    # Qwen's reasoning would be seconds of silence before the reply starts.
-    llm = openai.LLM(
-        model=args.llm,
-        api_key=key,
-        base_url=args.base_url,
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-    )
+    # The voice agent replies in text only: Realita is the only voice.
     session = AgentSession(
-        stt=STT(api_key=key, base_url=args.base_url, model=args.stt),
-        llm=llm,
-        vad=inference.VAD(model="silero"),
-        turn_handling={"turn_detection": "vad"},
+        llm=RealtimeModel(api_key=key, base_url=args.base_url, modalities=["text"]),
+        tts=voice.tts,
     )
     session.output.audio = voice
     events: list[dict[str, object]] = []
@@ -105,12 +95,13 @@ async def run(args: argparse.Namespace) -> None:
     await room.connect(url, token)
     try:
         await performer.start(room)
+        host = Host(voice, args.instructions)
         # Only the caller is heard: the linked participant, never the performer's
         # own published track.
         # Text is published as it is written: pacing it by the audio output would
         # follow the silent frames, and overrule what RealitaVoice says was heard.
         await session.start(
-            Host(voice, args.instructions),
+            host,
             room=room,
             room_options=room_io.RoomOptions(
                 participant_identity=args.caller or NOT_GIVEN,
@@ -118,16 +109,30 @@ async def run(args: argparse.Namespace) -> None:
                 text_output=room_io.TextOutputOptions(sync_transcription=False),
             ),
         )
-        session.generate_reply(instructions="Greet the caller in one short sentence.")
         # Until the caller leaves or the performance ends.
         performing = asyncio.ensure_future(performer.wait_closed())
+
+        async def listening() -> None:
+            await utils.wait_for_participant(room, identity=args.caller)
+            await host.realtime_llm_session.wait_until_ready()
+
+        ready = asyncio.ensure_future(listening())
         try:
-            await asyncio.wait([closed, performing], return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                [ready, closed, performing], return_when=asyncio.FIRST_COMPLETED
+            )
+            if done == {ready}:
+                # The caller is in the room and the voice agent can hear them.
+                ready.result()
+                record("ready")
+                session.say(GREETING)
+                await asyncio.wait([closed, performing], return_when=asyncio.FIRST_COMPLETED)
             if performing.done():
                 performing.result()
-            elif error := closed.result():
+            elif closed.done() and (error := closed.result()):
                 raise RealitaError(f"the agent session failed: {error.error}")
         finally:
+            ready.cancel()
             performing.cancel()
     finally:
         await session.aclose()
@@ -142,9 +147,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--reference-image", required=True, help="file, https URL or data URL")
     p.add_argument("--prompt", required=True, help="who performs, and how")
-    p.add_argument("--instructions", default=INSTRUCTIONS, help="for the language model")
-    p.add_argument("--llm", default=DEFAULT_LLM, help="chat model that writes the replies")
-    p.add_argument("--stt", default=DEFAULT_STT, help="speech-to-text model")
+    p.add_argument("--instructions", default=INSTRUCTIONS, help="for the voice agent")
     p.add_argument("--caller", help="identity of the participant to listen to (default: first)")
     p.add_argument("--params", default="{}", help="extra session params as a JSON object")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL, help="HTTP API root ending in /v1")

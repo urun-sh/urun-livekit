@@ -10,6 +10,7 @@ import pytest
 from aiohttp import web
 from livekit.agents import Agent, AgentSession, APIConnectOptions, llm
 
+from urun_livekit import RealtimeModel
 from urun_livekit.realita import RealitaError, RealitaPerformer, RealitaVoice, _performer
 from urun_livekit.realita._media import H264Assembler, MediaClock, parse_rtp
 
@@ -562,6 +563,76 @@ async def test_an_agent_session_speaks_through_realita_and_can_be_interrupted(ta
                 await until(lambda: len(directions(hub)) == 5)
                 assert directions(hub)[-1] == {"replace": True, "plan": [{"speech": "silent"}]}
                 assert reply.interrupted
+        finally:
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+class VoiceAgent(Hub):
+    """A local voice agent in a text-only session: the test says what it hears
+    and writes."""
+
+    async def _serve(self, request):
+        ws = self.ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created"})
+        async for message in ws:
+            event = json.loads(message.data)
+            self.received.append(event)
+            if event["type"] == "session.update":
+                await ws.send_json({"type": "session.updated"})
+        return ws
+
+    async def reply(self, text):
+        item = {"id": "item_1", "type": "message", "role": "assistant"}
+        for event in (
+            {"type": "response.created", "response": {"id": "resp_1"}},
+            {"type": "response.output_item.added", "item": item},
+            {
+                "type": "response.content_part.added",
+                "item_id": "item_1",
+                "part": {"type": "output_text"},
+            },
+            {"type": "response.output_text.delta", "item_id": "item_1", "delta": text[:12]},
+            {"type": "response.output_text.delta", "item_id": "item_1", "delta": text[12:]},
+            {"type": "response.output_text.done", "item_id": "item_1", "text": text},
+            {"type": "response.output_item.done", "item": item},
+            {"type": "response.done", "response": {"id": "resp_1", "status": "completed"}},
+        ):
+            await self.ws.send_json(event)
+
+
+@pytest.mark.asyncio
+async def test_a_text_only_voice_agent_reply_is_spoken_by_realita_and_interrupted(tap):
+    async with Hub() as hub, VoiceAgent() as brain:
+        show = performer(hub)
+        await asyncio.wait_for(show.start(Room()), 10)
+        leg = tap.instances[0]
+        try:
+            voice = RealitaVoice(show)
+            model = RealtimeModel(api_key="k", base_url=brain.base_url, modalities=["text"])
+            async with AgentSession(llm=model, tts=voice.tts, aec_warmup_duration=None) as session:
+                session.output.audio = voice
+                replies, states = [], []
+                session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+                session.on("agent_state_changed", lambda ev: states.append(ev.new_state))
+                await asyncio.wait_for(session.start(Voiced(voice)), 10)
+                await until(lambda: brain.received)
+                update = brain.received[0]["session"]
+                assert update["output_modalities"] == ["text"]
+                assert update["instructions"] == "Answer."
+
+                await brain.reply(REPLY)
+                await until(lambda: len(directions(hub)) == 2)
+                assert [d["plan"][0]["say"] for d in directions(hub)] == SENTENCES
+                leg.speech.push(np.full(960, 4000, np.int16), 0.0)
+                await until(lambda: "speaking" in states)
+
+                # The reply is written in full; the caller talks over Realita.
+                await brain.ws.send_json({"type": "input_audio_buffer.speech_started"})
+                await until(lambda: replies[0].done())
+                assert replies[0].interrupted
+                await until(lambda: len(directions(hub)) == 3)
+                assert directions(hub)[-1] == {"replace": True, "plan": [{"speech": "silent"}]}
         finally:
             await asyncio.wait_for(show.aclose(), 10)
 

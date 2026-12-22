@@ -2,14 +2,17 @@
 
 ## Unreleased
 
+- `RealtimeModel(modalities=["text"])` takes the voice agent's replies as text,
+  for an `AgentSession` that voices them itself. The session still hears the
+  caller and reports when they start speaking.
 - Preview: `urun_livekit.realita.RealitaVoice` makes the Realita performer the
-  voice of a LiveKit `AgentSession`: the session listens and writes the reply,
-  Realita speaks it sentence by sentence, and speaking over it interrupts it.
-  There is no text-to-speech service.
+  voice of a LiveKit `AgentSession`: Realita speaks the reply sentence by
+  sentence, and speaking over it interrupts it. There is no text-to-speech
+  service.
 - `RealitaPerformer.interrupt()` silences the published audio and drops the
   lines not yet spoken.
-- `python -m urun_livekit.examples.realita.converse` talks with one participant.
-  The `examples` extra now installs `livekit-plugins-openai`.
+- `python -m urun_livekit.examples.realita.converse` talks with one participant
+  through the voice agent.
 
 ## 0.2.0
 
