@@ -89,7 +89,11 @@ class H264Assembler:
             current = self._pending.pop(self._next, None)
             if current is None:
                 if self._gap_since is None:
-                    self._gap_since = self._newest
+                    # Measured from the packet after the gap, not from now:
+                    # gaps queued behind one another are waited for together,
+                    # not in turn, and a keyframe behind them is not held back.
+                    following = min(self._pending, key=lambda s: _delta(s, self._next or 0, 16))
+                    self._gap_since = self._pending[following].timestamp
                 if _delta(self._newest, self._gap_since, 32) <= self._window:
                     break
                 self._gap_since = None

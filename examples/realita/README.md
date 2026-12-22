@@ -93,10 +93,9 @@ performance.
 - It speaks fixed lines. It does not listen to the room, hold a conversation or
   support interruption.
 - It is verified against a live Realita performance at the default 1920x1080
-  and at 1344x768 (`params={"vsr": False}`). In the one live 1080p run, on a
-  2 vCPU machine that also ran the LiveKit server and the recorder, the picture
-  froze once, for 3 s, early on and otherwise held 24 fps. The 1344x768 run did
-  not freeze.
+  and at 1344x768 (`params={"vsr": False}`).
+- A video packet that is lost and not retransmitted within `playout_delay`
+  freezes the picture until the next keyframe.
 - It needs Node.js 22 or newer.
 - `playout_delay` (0.5 s) adds that much latency. It is also how long the
   performer waits for retransmitted video, so a value below the network's

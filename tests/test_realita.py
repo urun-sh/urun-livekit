@@ -3,6 +3,7 @@
 import asyncio
 import json
 import struct
+import time
 
 import numpy as np
 import pytest
@@ -171,8 +172,9 @@ class Tap:
 
     instances: list["Tap"] = []
 
-    def __init__(self, trace, video, audio, speech, *, node, reorder):
+    def __init__(self, trace, video, audio, speech, *, node, reorder, backlog):
         self.speech = speech
+        self.video = video
         self.first_video = asyncio.Event()
         self.grants = []
         self.closed = False
@@ -361,3 +363,91 @@ async def test_no_presence_is_sent_while_queued(monkeypatch):
         await sleep(0)
     presence.cancel()
     assert "session.presence" in sent
+
+
+def test_gaps_behind_one_another_are_waited_for_together():
+    assembler = H264Assembler(window=0.5)
+    assert push_all(assembler, keyframe(0, 0))
+
+    # One packet per picture; five are lost 125 ms apart and a keyframe follows.
+    def picture(sequence, index):
+        return rtp(sequence, index * 3750, SLICE, marker=True)
+
+    lost = {5, 8, 11, 14, 17}
+    before = [picture(n, n - 3) for n in range(4, 20) if n not in lost]
+    after = [picture(n, n - 6) for n in range(24, 37)]
+    units = push_all(assembler, before + keyframe(20, 17 * 3750) + after)
+
+    # 0.55 s after the last loss the keyframe is out, not 2.5 s after the first.
+    assert assembler.losses == 5
+    assert any(unit.keyframe for unit in units)
+    assert not assembler.needs_keyframe
+
+
+
+
+@pytest.mark.asyncio
+async def test_neither_node_process_gets_the_keys_or_tokens(monkeypatch, tmp_path):
+    seen = tmp_path / "env"
+    node = tmp_path / "node"
+    # Answers --version, then stands in for the media tap: records its environment and exits.
+    node.write_text(
+        f'#!/bin/sh\nenv >>"{seen}"\n[ "$1" = --version ] && echo v22.0.0\n',
+    )
+    node.chmod(0o755)
+    monkeypatch.setattr(_performer, "TAP", node)
+    for name in ("URUN_API_KEY", "LIVEKIT_TOKEN", "LIVEKIT_API_SECRET"):
+        monkeypatch.setenv(name, "secret-value")
+    async with Hub(admit=False) as hub:
+        show = performer(hub, node=str(node))
+        with pytest.raises(RealitaError, match="media tap exited"):
+            await asyncio.wait_for(show.start(Room()), 10)
+
+    assert seen.read_text().count("PATH=") == 2
+    assert "secret-value" not in seen.read_text()
+
+
+@pytest.mark.asyncio
+async def test_a_keyframe_that_overflows_the_backlog_lets_the_next_pictures_through():
+    trace = _performer.Trace()
+    playout = _performer.Playout(None, delay=0, limit=1, on_drop=lambda: None)
+    receiver = _performer.Receiver(
+        trace, playout, playout, None, node="node", reorder=0.5, backlog=3
+    )
+    receiver._command = lambda message: None
+    decoded = []
+    receiver._decode = lambda data: decoded.append(data) or []
+
+    def deliver(packet):
+        sequence, timestamp, payload = packet
+        header = struct.pack(">BBHII", 0x80, 101 | 0x80, sequence, timestamp, 7)
+        receiver._video_packet(header + payload)
+
+    single = b"\x65" + b"k"
+    deliver((0, 0, single))
+    for sequence in (1, 2):
+        deliver((sequence, sequence * 3750, SLICE))
+    deliver((3, 3 * 3750, single))  # finds the backlog full
+    deliver((4, 4 * 3750, SLICE))
+    decoding = asyncio.create_task(receiver.decode_video())
+    while len(decoded) < 2:
+        await asyncio.sleep(0.01)
+    decoding.cancel()
+    await receiver.close()
+
+    assert decoded == [START + single, START + SLICE]
+
+
+@pytest.mark.asyncio
+async def test_a_playout_delay_of_several_seconds_drops_no_pictures(tap):
+    async with Hub() as hub:
+        show = performer(hub, playout_delay=3.0)
+        await asyncio.wait_for(show.start(Room()), 10)
+        [leg] = tap.instances
+        now = time.monotonic()
+        # What arrives in the 4 s before the first of these pictures is due.
+        for index in range(96):
+            leg.video.put(now + index / 24, object())
+        await show.aclose()
+
+    assert "video_frames_dropped" not in show.report()["counters"]

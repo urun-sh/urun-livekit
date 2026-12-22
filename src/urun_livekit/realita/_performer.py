@@ -40,9 +40,19 @@ DEFAULT_MODEL = "sensenova-realita-v1:fp8"
 
 # Built from realita-tap/ when the package is built.
 TAP = Path(__file__).with_name("tap.bundle.mjs")
-
 _NODE_MAJOR = 22
+# All the Node.js processes get from this process's environment: what finding and
+# running node needs, and none of the caller's keys or tokens.
+_NODE_ENV = ("PATH", "HOME", "SYSTEMROOT", "TMPDIR", "NODE_EXTRA_CA_CERTS")
 _VIDEO_RTP, _AUDIO_RTP, _EVENT = 1, 2, 3
+# Frame rates the playout queues are sized for.
+_VIDEO_FPS_MAX, _AUDIO_FPS = 30, 50
+
+
+def _node_env() -> dict[str, str]:
+    return {name: os.environ[name] for name in _NODE_ENV if name in os.environ}
+
+
 # RMS of 16-bit samples above which the performance counts as speaking.
 _SPEECH_RMS = 500
 # Silence that ends a spoken line.
@@ -217,6 +227,7 @@ class Receiver:
         *,
         node: str,
         reorder: float,
+        backlog: int,
     ) -> None:
         self._trace = trace
         self._video_out = video
@@ -233,10 +244,14 @@ class Receiver:
         self._opus.layout = "stereo"
         self._resampler = av.AudioResampler(format="s16", layout="stereo", rate=AUDIO_CLOCK)
         self._decoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h264")
-        self._units: asyncio.Queue = asyncio.Queue(48)
+        # Encoded pictures waiting for the decoder.
+        self._units: asyncio.Queue = asyncio.Queue(backlog)
+        # Set when pictures were skipped: the decoder resumes at a keyframe.
+        self._await_keyframe = False
         self._last_audio: int | None = None
         self._last_pli = 0.0
         self.first_video = asyncio.Event()
+
 
     async def start(self) -> None:
         self._process = await asyncio.create_subprocess_exec(
@@ -244,6 +259,7 @@ class Receiver:
             str(TAP),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
+            env=_node_env(),
         )
 
     def _command(self, message: dict[str, object]) -> None:
@@ -301,18 +317,18 @@ class Receiver:
         units = self._assembler.push(packet)
         if self._assembler.losses != losses:
             self._trace.count("video_losses", self._assembler.losses - losses)
-        if self._assembler.needs_keyframe:
+        if self._assembler.needs_keyframe or self._await_keyframe:
             self._request_keyframe()
         for unit in units:
             if self._units.full():
                 # Decoding fell behind: skip ahead to the next keyframe.
+                skipped = self._units.qsize()
                 while not self._units.empty():
                     self._units.get_nowait()
-                    self._trace.count("video_units_dropped")
-                self._assembler.needs_keyframe = True
+                self._trace.count("video_units_dropped", skipped)
+                self._trace.mark("video_backlog_dropped", units=skipped)
+                self._await_keyframe = True
                 self._request_keyframe()
-                if not unit.keyframe:
-                    return
             self._units.put_nowait(unit)
 
     def _decode(self, data: bytes) -> list[rtc.VideoFrame]:
@@ -330,13 +346,19 @@ class Receiver:
         loop = asyncio.get_running_loop()
         while True:
             unit = await self._units.get()
+            if self._await_keyframe:
+                if not unit.keyframe:
+                    self._trace.count("video_units_dropped")
+                    continue
+                self._await_keyframe = False
             started = time.monotonic()
             try:
                 frames = await loop.run_in_executor(self._decoder, self._decode, unit.data)
             except av.error.FFmpegError as error:
                 self._trace.count("video_decode_errors")
                 logger.warning("H.264 decode failed: %s", error)
-                self._assembler.needs_keyframe = True
+                self._await_keyframe = True
+                self._request_keyframe()
                 continue
             self._trace.decode_ms.append((time.monotonic() - started) * 1000)
             seconds = self._clocks["video"].seconds(unit.timestamp)
@@ -460,7 +482,7 @@ async def _require_node(node: str) -> str:
     if path is None:
         raise RealitaError(f"{need}: {node!r} was not found on PATH")
     process = await asyncio.create_subprocess_exec(
-        path, "--version", stdout=asyncio.subprocess.PIPE
+        path, "--version", stdout=asyncio.subprocess.PIPE, env=_node_env()
     )
     output, _ = await process.communicate()
     version = output.decode(errors="replace").strip()
@@ -698,16 +720,19 @@ class RealitaPerformer:
 
         room.on("disconnected", disconnected)
         publisher = RoomPublisher(room, trace, video_bitrate=self._video_bitrate, fps=24)
+        # The video queues hold what the delay keeps back and 2 s of backlog; a
+        # wait for a lost packet releases that much at once.
+        video_frames = int((self._playout_delay + 2.0) * _VIDEO_FPS_MAX)
         video = Playout(
             publisher.video,
             delay=self._playout_delay,
-            limit=48,
+            limit=video_frames,
             on_drop=lambda: trace.count("video_frames_dropped"),
         )
         audio = Playout(
             publisher.audio,
             delay=self._playout_delay,
-            limit=200,
+            limit=int((self._playout_delay + 4.0) * _AUDIO_FPS),
             on_drop=lambda: trace.count("audio_frames_dropped"),
         )
         receiver: Receiver | None = None
@@ -715,7 +740,13 @@ class RealitaPerformer:
             # A packet that lands after its picture was due is no use, so the
             # wait for a retransmission is the playout delay.
             receiver = Receiver(
-                trace, video, audio, self._speech, node=node, reorder=self._playout_delay
+                trace,
+                video,
+                audio,
+                self._speech,
+                node=node,
+                reorder=self._playout_delay,
+                backlog=video_frames,
             )
             await receiver.start()
             headers = {"Authorization": f"Bearer {self._api_key}"}
