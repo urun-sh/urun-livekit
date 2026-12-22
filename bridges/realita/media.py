@@ -56,12 +56,16 @@ class AccessUnit:
 class H264Assembler:
     """Reorders video packets and yields decodable access units.
 
-    A missing packet is waited for until ``window`` newer packets arrived (the
-    time a NACK retransmission has to land); then it counts as lost.
+    A missing packet is waited for while newer packets cover ``window`` seconds
+    of video, then it counts as lost. The wait is a time, not a packet count: a
+    retransmission takes a round trip, however many packets the bitrate sends
+    meanwhile.
     """
 
-    def __init__(self, window: int = 64) -> None:
-        self._window = window
+    def __init__(self, window: float = 0.5) -> None:
+        self._window = window * VIDEO_CLOCK
+        self._newest: int | None = None
+        self._gap_since: int | None = None
         self._pending: dict[int, RtpPacket] = {}
         self._next: int | None = None
         self._nals: list[bytes] = []
@@ -78,15 +82,21 @@ class H264Assembler:
         if _delta(packet.sequence, self._next, 16) < 0:
             return []
         self._pending[packet.sequence] = packet
+        if self._newest is None or _delta(packet.timestamp, self._newest, 32) > 0:
+            self._newest = packet.timestamp
         units: list[AccessUnit] = []
         while self._pending:
             current = self._pending.pop(self._next, None)
             if current is None:
-                if len(self._pending) <= self._window:
+                if self._gap_since is None:
+                    self._gap_since = self._newest
+                if _delta(self._newest, self._gap_since, 32) <= self._window:
                     break
+                self._gap_since = None
                 self._drop()
                 self._next = min(self._pending, key=lambda s: _delta(s, self._next or 0, 16))
                 continue
+            self._gap_since = None
             self._next = (self._next + 1) & 0xFFFF
             unit = self._consume(current)
             if unit is not None:

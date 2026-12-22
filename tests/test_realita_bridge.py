@@ -66,7 +66,7 @@ def test_access_unit_survives_fragmentation_reordering_and_sequence_wrap():
 
 
 def test_after_a_loss_nothing_is_emitted_until_the_next_keyframe():
-    assembler = H264Assembler(window=2)
+    assembler = H264Assembler(window=0.1)
     assert push_all(assembler, keyframe(0, 9000))
 
     # Sequence 4 never arrives; the pictures after it reference it.
@@ -76,6 +76,21 @@ def test_after_a_loss_nothing_is_emitted_until_the_next_keyframe():
 
     [recovered] = push_all(assembler, keyframe(9, 90000))
     assert recovered.keyframe and not assembler.needs_keyframe
+
+
+def test_a_retransmission_is_used_however_many_packets_overtook_it():
+    assembler = H264Assembler(window=0.5)
+    assert push_all(assembler, keyframe(0, 9000))
+
+    # 300 packets, 125 ms of video, arrive before the retransmission of sequence 4.
+    overtaking = [
+        rtp(5 + i, 12750 + (i // 100) * 3750, SLICE, marker=i % 100 == 99) for i in range(300)
+    ]
+    assert push_all(assembler, overtaking) == []
+    units = assembler.push(rtp(4, 9000, SLICE, marker=True))
+
+    assert [unit.timestamp for unit in units] == [9000, 12750, 16500, 20250]
+    assert assembler.losses == 0
 
 
 def test_sender_reports_put_both_tracks_on_one_timeline():

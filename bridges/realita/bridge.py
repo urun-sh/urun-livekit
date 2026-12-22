@@ -204,6 +204,7 @@ class Receiver:
         speech: SpeechMeter,
         *,
         node: str,
+        reorder: float,
     ) -> None:
         self._trace = trace
         self._video_out = video
@@ -211,7 +212,7 @@ class Receiver:
         self._speech = speech
         self._node = node
         self._process: asyncio.subprocess.Process | None = None
-        self._assembler = H264Assembler()
+        self._assembler = H264Assembler(reorder)
         self._clocks = {"video": MediaClock(VIDEO_CLOCK), "audio": MediaClock(AUDIO_CLOCK)}
         self._local_minus_ntp: float | None = None
         self._h264 = av.CodecContext.create("h264", "r")
@@ -501,7 +502,9 @@ async def run(args: argparse.Namespace, trace: Trace) -> None:
         on_drop=lambda: trace.count("audio_frames_dropped"),
     )
     speech = SpeechMeter(trace)
-    receiver = Receiver(trace, video, audio, speech, node=args.node)
+    # A packet that lands after its picture was due is no use, so the wait for
+    # a retransmission is the playout delay.
+    receiver = Receiver(trace, video, audio, speech, node=args.node, reorder=args.playout_delay)
     tasks: set[asyncio.Task] = set()
     try:
         await receiver.start()
@@ -566,7 +569,13 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--ready-timeout", type=float, default=60.0)
     p.add_argument("--speech-timeout", type=float, default=30.0)
     p.add_argument("--hold", type=float, default=2.0, help="seconds to stay after the last line")
-    p.add_argument("--playout-delay", type=float, default=0.3)
+    p.add_argument(
+        "--playout-delay",
+        type=float,
+        default=0.5,
+        help="seconds of media held back to keep both tracks in sync and to wait for "
+        "retransmitted video",
+    )
     p.add_argument("--video-bitrate", type=int, default=3_000_000)
     p.add_argument("--node", default="node", help="Node.js 22+ executable for the media tap")
     p.add_argument("--trace", type=Path, help="write timings and counters to this JSON file")

@@ -56,7 +56,8 @@ another shell first, with a token for a different identity:
 ```
 
 It writes `recording.mp4` and `recording.json`: when video and audio arrived,
-when each line started and ended, the resolution and the frame count.
+when each line started and ended, the resolution, the frame count and the
+received frame rate.
 
 `--trace` records the bridge's side in seconds since the dial (queued, media
 granted, first frames, each line, teardown), the region-bearing media host, and
@@ -64,9 +65,14 @@ counts of lost and dropped media. It holds no keys or grants.
 
 ## Limits
 
-- It is verified against a local stand-in for the hub session and performer,
-  with a real media server and LiveKit server. It is not verified against a live
-  Realita performance.
+- It is verified against a live Realita performance at 1344x768
+  (`--params '{"vsr": false}'`). Realita's default 1080p output is verified only
+  with a local stand-in performer.
+- `--playout-delay` (0.5 s) adds that much latency. It is also how long the bridge
+  waits for retransmitted video, so a value below the network's recovery time
+  drops pictures.
+- The performer can repeat the end of a line. The bridge publishes the
+  performance as it arrives and does not correct it.
 - It speaks fixed lines. It does not listen to the room, hold a conversation or
   support interruption.
 - A line's end is detected from 1.2 s of silence in the received audio.
