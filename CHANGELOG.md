@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.7
 
 - The session sends caller audio in 20 ms appends instead of 100 ms. The
   server sees the start of a barge-in up to 80 ms sooner.

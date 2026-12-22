@@ -10,7 +10,7 @@ from .tokens import room_token
 
 # Kept in sync with pyproject.toml's project.version; the release workflow
 # asserts the release tag matches both.
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 __all__ = [
     "DEFAULT_BASE_URL",
