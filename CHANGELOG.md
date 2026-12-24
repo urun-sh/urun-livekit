@@ -15,6 +15,11 @@
   through the voice agent. It interrupts a reply as soon as its own voice
   activity detector hears the caller, without waiting for the voice agent's
   `speech_started`.
+- The Realita performer no longer loses video to bursts of packets on a small
+  machine: its media tap empties the socket on a thread of its own.
+- When Realita's media stops for 5 s, `RealitaPerformer.wait_closed()` and
+  `say()` raise `RealitaError` and the session closes. Each later line used to
+  wait 30 s and fail on its own.
 
 ## 0.2.0
 

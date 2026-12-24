@@ -84,8 +84,9 @@ finally:
 
 The room is yours: the performer publishes into it and never connects or
 disconnects it. `wait_closed()` returns after `aclose()` and raises
-`RealitaError` if the performance fails on its own. A performer runs one
-performance. `interrupt()` stops what is being spoken.
+`RealitaError` if the performance fails on its own, for example when no media
+has arrived for 5 s. A performer runs one performance. `interrupt()` stops what
+is being spoken.
 
 ## Talk with it
 
