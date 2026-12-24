@@ -16,10 +16,11 @@ WebSocket protocol:
   time — the session's model is bound on the connect URL, so no
   ``session.update`` names a model;
 - ``session.update`` carrying the agent's ``instructions``, its function
-  ``tools``, ``tool_choice`` and ``output_modalities: ["audio"]`` (the
-  agent's replies are spoken), sent when the agent configures the session
-  and again first thing on every reconnect. A session with no instructions
-  and no tools sends none and keeps the endpoint's default behavior;
+  ``tools``, ``tool_choice`` and ``output_modalities`` (``["audio"]``: the
+  replies are spoken; ``["text"]``: they arrive as text only), sent when the
+  agent configures the session and again first thing on every reconnect. A
+  spoken session with no instructions and no tools sends none and keeps the
+  endpoint's default behavior;
 - continuous ``input_audio_buffer.append`` of 24 kHz mono PCM16, silence
   included — the server runs its own VAD and never asks the client to
   commit or clear;
@@ -38,12 +39,19 @@ WebSocket protocol:
   ``function_call_output``, and the server speaks the result in its own
   next response (no ``response.create``).
 
+A text-only session (``RealtimeModel(modalities=["text"])``) hears and writes
+replies, streamed as ``response.output_text.delta``; the ``AgentSession``
+voices them through its ``tts_node``. The server still reports the caller's
+speech onset, but it does not know what was heard of a reply, so its history
+keeps the whole text of an interrupted one.
+
 LiveKit adapter capabilities:
 
 - **Server turn detection** (``turn_detection=True``): the server commits
   turns and starts replies on its own.
 - **Direct audio output** (``audio_output=True``): reply audio streams
-  back as ``response.output_audio.delta`` — no TTS leg.
+  back as ``response.output_audio.delta`` — no TTS leg. A text-only session
+  has ``audio_output=False``.
 - **User transcription** (``user_transcription=True``): the server's
   transcript of each caller turn reaches the session as a final user
   transcript and joins the chat history.
@@ -71,8 +79,9 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 from urllib.parse import quote_plus, urlparse, urlunparse
 
 import aiohttp
@@ -166,6 +175,7 @@ class _RealtimeOptions:
     api_key: str
     base_url: str
     conn_options: APIConnectOptions
+    text_only: bool
 
 
 @dataclass
@@ -205,6 +215,8 @@ class RealtimeModel(llm.RealtimeModel):
             constructing without any key raises ``ValueError``.
         base_url: The HTTP API root ending in ``/v1`` — the adapter derives
             the WebSocket scheme, path and encoded model from it.
+        modalities: ``["audio"]`` for spoken replies, ``["text"]`` for replies
+            as text that the ``AgentSession`` voices itself.
     """
 
     def __init__(
@@ -214,7 +226,11 @@ class RealtimeModel(llm.RealtimeModel):
         api_key: str | None = None,
         base_url: str = DEFAULT_BASE_URL,
         conn_options: APIConnectOptions = DEFAULT_API_CONNECT_OPTIONS,
+        modalities: Sequence[Literal["text", "audio"]] = ("audio",),
     ) -> None:
+        text_only = list(modalities) == ["text"]
+        if not text_only and "audio" not in modalities:
+            raise ValueError(f'modalities must be ["audio"] or ["text"], got {list(modalities)!r}')
         super().__init__(
             capabilities=RealtimeCapabilities(
                 message_truncation=False,
@@ -223,7 +239,7 @@ class RealtimeModel(llm.RealtimeModel):
                 # the server speaks a function's result itself once it has
                 # the output; the client never sends response.create for it
                 auto_tool_reply_generation=True,
-                audio_output=True,
+                audio_output=not text_only,
                 manual_function_calls=False,
                 mutable_instructions=True,
                 mutable_tools=True,
@@ -235,7 +251,11 @@ class RealtimeModel(llm.RealtimeModel):
                 "api_key must be set explicitly or through the URUN_API_KEY environment variable"
             )
         self._opts = _RealtimeOptions(
-            model=model, api_key=api_key, base_url=base_url, conn_options=conn_options
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            conn_options=conn_options,
+            text_only=text_only,
         )
         self._http_session: aiohttp.ClientSession | None = None
 
@@ -395,11 +415,11 @@ class RealtimeSession(llm.RealtimeSession):
         tools = _tool_schemas(self._tools.flatten())
         if tools:
             session["tools"] = tools
-        if not session:
+        if not session and not self._opts.text_only:
             return None
         if isinstance(self._tool_choice, str) and self._tool_choice in _TOOL_CHOICES:
             session["tool_choice"] = self._tool_choice
-        session["output_modalities"] = ["audio"]
+        session["output_modalities"] = ["text"] if self._opts.text_only else ["audio"]
         return {"type": "session.update", "session": {"type": "realtime", **session}}
 
     def _send_session_update(self) -> None:
@@ -770,8 +790,14 @@ class RealtimeSession(llm.RealtimeSession):
             self._handle_transcript_delta(event)
         elif kind == "response.output_audio_transcript.done":
             self._handle_transcript_done(event)
-        elif kind == "response.output_text.delta" or kind == "response.output_text.done":
-            pass  # the same text as the audio transcript; reading both would double it
+        elif kind == "response.output_text.delta":
+            # in a spoken reply, the same text as the audio transcript;
+            # reading both would double it
+            if self._opts.text_only:
+                self._handle_transcript_delta(event)
+        elif kind == "response.output_text.done":
+            if self._opts.text_only:
+                self._handle_transcript_done(event)
         elif kind == "response.output_audio.done":
             pass
         elif kind == "response.content_part.done" or kind == "conversation.item.added":
@@ -838,6 +864,8 @@ class RealtimeSession(llm.RealtimeSession):
             audio_ch=Chan(),
             modalities=asyncio.get_running_loop().create_future(),
         )
+        if self._opts.text_only:
+            item_generation.modalities.set_result(["text"])
         self._current_generation.message_ch.send_nowait(
             MessageGeneration(
                 message_id=item_id,
@@ -917,7 +945,7 @@ class RealtimeSession(llm.RealtimeSession):
         item_generation = self._current_generation.messages.get(item_id)
         if item_generation is None:
             return
-        transcript = event.get("transcript") or ""
+        transcript = event.get("transcript") or event.get("text") or ""
         with contextlib.suppress(ChanClosed):
             item_generation.text_ch.send_nowait(transcript)
 

@@ -57,6 +57,16 @@ def _node_env() -> dict[str, str]:
 _SPEECH_RMS = 500
 # Silence that ends a spoken line.
 _SPEECH_GAP = 1.2
+# Silence that ends lines queued together while some are still to be spoken.
+_LINES_GAP = 4.0
+# A direction takes effect on Realita's next 17-frame chunk (0.71 s), so speech
+# heard sooner than this after an interruption is still the old line.
+_CUT_MIN = 0.7
+# Silence, after that, which shows that the interrupted speech is over.
+_CUT_QUIET = 0.3
+# Seconds without a packet on either track after which the media has stopped:
+# Realita sends both all the time, silent or not.
+_MEDIA_GAP = 5
 
 
 class RealitaError(RuntimeError):
@@ -120,6 +130,12 @@ class Playout:
             self._on_drop()
         self._queue.put_nowait((seconds, frame))
 
+    def replace(self, change: Callable[[object], object]) -> None:
+        """Change the frames that are still waiting, keeping their times."""
+        for _ in range(self._queue.qsize()):
+            seconds, frame = self._queue.get_nowait()
+            self._queue.put_nowait((seconds, change(frame)))
+
     async def run(self) -> None:
         while True:
             seconds, frame = await self._queue.get()
@@ -158,6 +174,11 @@ class RoomPublisher:
             self._trace.mark("video_published", width=frame.width, height=frame.height)
         self._video.capture_frame(frame)
 
+    def clear_audio(self) -> None:
+        """Drop the audio handed to LiveKit and not yet sent."""
+        if self._audio is not None:
+            self._audio.clear_queue()
+
     async def audio(self, frame: object) -> None:
         assert isinstance(frame, rtc.AudioFrame)
         if self._audio is None:
@@ -188,31 +209,81 @@ class RoomPublisher:
 
 
 class SpeechMeter:
-    """Where spoken lines start and end in the received audio."""
+    """Where spoken lines start and end in the received audio.
+
+    After :meth:`cut` the audio still to come is the interrupted speech, to be
+    muted: ``cutting`` stays set until that speech has stopped and
+    :meth:`resume` announces a new line.
+    """
 
     def __init__(self, trace: Trace) -> None:
         self._trace = trace
-        self._last_voice = 0.0
+        self.last_voice = 0.0
+        # Frames that carried speech, to tell one line's end from the next one's.
+        self.voiced = 0
         self.speaking = False
         self.started = asyncio.Event()
         self.ended = asyncio.Event()
+        self.cuts = 0
+        self.cutting = False
+        self._cut_at = 0.0
+        self._quiet_since: float | None = None
+        self._quiet = False
+        self._resume = False
 
     def arm(self) -> None:
         self.started.clear()
         self.ended.clear()
 
+    def cut(self, now: float) -> None:
+        self.cuts += 1
+        self.cutting = True
+        self._cut_at = now
+        self._quiet_since = None
+        self._quiet = self._resume = False
+        self.speaking = False
+        # Whoever waits for the interrupted line is done with it.
+        self.started.set()
+        self.ended.set()
+
+    def resume(self) -> None:
+        self._resume = True
+        if self._quiet:
+            self.cutting = False
+
     def push(self, pcm: np.ndarray, now: float) -> None:
         rms = float(np.sqrt(np.mean(np.square(pcm, dtype=np.float64)))) if pcm.size else 0.0
-        if rms >= _SPEECH_RMS:
-            self._last_voice = now
+        if self.cutting:
+            self._await_quiet(rms, now)
+        elif rms >= _SPEECH_RMS:
+            self.last_voice = now
+            self.voiced += 1
             if not self.speaking:
                 self.speaking = True
                 self._trace.mark("speech_start")
                 self.started.set()
-        elif self.speaking and now - self._last_voice >= _SPEECH_GAP:
+        elif self.speaking and now - self.last_voice >= _SPEECH_GAP:
             self.speaking = False
-            self._trace.mark("speech_end", last_voice_ago=round(now - self._last_voice, 2))
+            self._trace.mark("speech_end", last_voice_ago=round(now - self.last_voice, 2))
             self.ended.set()
+
+    def _await_quiet(self, rms: float, now: float) -> None:
+        if self._quiet:
+            return
+        if rms >= _SPEECH_RMS:
+            self.last_voice = now
+            self._quiet_since = None
+        elif now - self._cut_at < _CUT_MIN:
+            self._quiet_since = None
+        elif self._quiet_since is None:
+            self._quiet_since = now
+        elif now - self._quiet_since >= _CUT_QUIET:
+            self._quiet = True
+            # How long the interrupted speech went on arriving.
+            tail = max(0.0, self.last_voice - self._cut_at)
+            self._trace.mark("speech_cut", after=round(tail, 2))
+            if self._resume:
+                self.cutting = False
 
 
 class Receiver:
@@ -250,8 +321,8 @@ class Receiver:
         self._await_keyframe = False
         self._last_audio: int | None = None
         self._last_pli = 0.0
+        self._packets = 0
         self.first_video = asyncio.Event()
-
 
     async def start(self) -> None:
         self._process = await asyncio.create_subprocess_exec(
@@ -286,6 +357,8 @@ class Receiver:
             while True:
                 kind, size = struct.unpack(">BI", await stream.readexactly(5))
                 payload = await stream.readexactly(size)
+                if kind != _EVENT:
+                    self._packets += 1
                 if kind == _VIDEO_RTP:
                     self._video_packet(payload)
                 elif kind == _AUDIO_RTP:
@@ -294,6 +367,18 @@ class Receiver:
                     self._event(json.loads(payload))
         except asyncio.IncompleteReadError:
             raise RealitaError("media tap exited") from None
+
+    async def watch(self) -> None:
+        """Raise once media that had begun no longer arrives."""
+        await self.first_video.wait()
+        seen, quiet = self._packets, 0
+        while quiet < _MEDIA_GAP:
+            # Counts turns of this loop, so that a loop that was held up is not
+            # taken for media that stopped.
+            await asyncio.sleep(1)
+            quiet = quiet + 1 if self._packets == seen else 0
+            seen = self._packets
+        raise RealitaError(f"Realita's media stopped: nothing arrived for {_MEDIA_GAP} s")
 
     def _event(self, message: dict) -> None:
         name = message.get("event")
@@ -391,6 +476,8 @@ class Receiver:
                     self._trace.mark("first_audio_frame")
                 self._trace.count("audio_frames")
                 self._speech.push(pcm, now)
+                if self._speech.cutting:
+                    pcm = np.zeros_like(pcm)
                 self._audio_out.put(
                     clock.seconds(packet.timestamp),
                     rtc.AudioFrame(pcm.tobytes(), AUDIO_CLOCK, 2, frame.samples),
@@ -466,11 +553,18 @@ class HubSession:
             await self._ws.send_json({"type": "session.presence"})
 
     async def say(self, line: str) -> None:
+        await self._direct(False, {"speech": "speak", "say": line})
+
+    async def cut(self) -> None:
+        """Replace every entry not yet spoken with silence, from the next chunk."""
+        await self._direct(True, {"speech": "silent"})
+
+    async def _direct(self, replace: bool, entry: dict[str, str]) -> None:
         await self._ws.send_json(
             {
                 "type": "input_stream.append",
                 "stream": "direction",
-                "events": [{"replace": False, "plan": [{"speech": "speak", "say": line}]}],
+                "events": [{"replace": replace, "plan": [entry]}],
             }
         )
 
@@ -490,6 +584,11 @@ async def _require_node(node: str) -> str:
     if process.returncode != 0 or not major.isdigit() or int(major) < _NODE_MAJOR:
         raise RealitaError(f"{need}: {path} reports {version or 'no version'}")
     return path
+
+
+def _silent(frame: object) -> rtc.AudioFrame:
+    assert isinstance(frame, rtc.AudioFrame)
+    return rtc.AudioFrame.create(frame.sample_rate, frame.num_channels, frame.samples_per_channel)
 
 
 def _reference(value: str | os.PathLike[str]) -> str:
@@ -515,6 +614,7 @@ class RealitaPerformer:
     and runs one performance. It publishes a camera and a microphone track
     from the room's local participant and never connects or disconnects the
     room. It speaks the lines it is given; it does not listen to the room.
+    :class:`RealitaVoice` makes it the voice of an agent that does.
     Needs Node.js 22 or newer on ``PATH``.
 
     Args:
@@ -574,6 +674,8 @@ class RealitaPerformer:
         self._task: asyncio.Task[None] | None = None
         self._ready = asyncio.Event()
         self._speaking = asyncio.Lock()
+        # Drops the published audio that has not been sent; set while running.
+        self._mute: Callable[[], None] | None = None
         # Set once teardown is under way, so it is never cancelled halfway.
         self._stopping = False
 
@@ -603,26 +705,90 @@ class RealitaPerformer:
             raise self._ended()
 
     async def say(self, line: str) -> None:
-        """Speak ``line`` and return when it has been spoken.
+        """Speak ``line`` and return when it has been spoken or interrupted.
 
         Lines are spoken one at a time, in the order of the calls. The end of a
-        line is 1.2 s of silence in the received audio. Raises
-        :class:`RealitaError` if the performance has ended or the line was not
-        spoken within ``speech_timeout``.
+        line is 1.2 s of silence in the received audio, or ``playout_delay`` if
+        that is longer. Raises :class:`RealitaError` if the performance has
+        ended or the line was not spoken within ``speech_timeout``.
         """
+        cuts = self._speech.cuts
         async with self._speaking:
-            if self._task is None or not self._ready.is_set():
-                raise RealitaError("start() the performance first")
-            if self._task.done() or self._session is None:
-                raise self._ended()
-            self._speech.arm()
-            self._trace.mark("line_sent")
-            try:
-                await self._session.say(line)
-            except ConnectionError as error:
-                raise RealitaError(f"the line could not be sent: {error}") from error
+            if self._speech.cuts != cuts:
+                return  # interrupted while waiting for the line before it
+            sent = await self._queue(line)
+            await self._started(sent)
+            await self._spoken(sent)
+
+    async def interrupt(self) -> None:
+        """Stop what is being spoken and drop the lines still queued.
+
+        The published audio goes silent at once. Realita takes the change on its
+        next chunk, so the picture keeps talking a little longer. A pending
+        :meth:`say` returns. Does nothing unless a performance is running.
+        """
+        session = self._session
+        if session is None or self._mute is None or not self._ready.is_set():
+            return
+        self._speech.cut(time.monotonic())
+        self._mute()
+        self._trace.mark("interrupted")
+        try:
+            await session.cut()
+        except ConnectionError as error:
+            raise RealitaError(f"the interruption could not be sent: {error}") from error
+
+    async def _queue(self, line: str) -> tuple[int, int]:
+        """Add ``line`` to what Realita speaks, without waiting for it.
+
+        Returns what :meth:`_started` and :meth:`_spoken` need to wait for it.
+        """
+        if self._task is None or not self._ready.is_set():
+            raise RealitaError("start() the performance first")
+        if self._task.done() or self._session is None:
+            raise self._ended()
+        self._speech.resume()
+        self._speech.arm()
+        sent = (self._speech.voiced, self._speech.cuts)
+        self._trace.mark("line_sent")
+        try:
+            await self._session.say(line)
+        except ConnectionError as error:
+            raise RealitaError(f"the line could not be sent: {error}") from error
+        return sent
+
+    async def _started(self, sent: tuple[int, int]) -> None:
+        """Return once the room hears speech, or the line is interrupted."""
+        if not self._speech.speaking and self._speech.cuts == sent[1]:
             await self._while_running(self._speech.started.wait(), "the line did not start")
-            await self._while_running(self._speech.ended.wait(), "the line did not end")
+        if self._speech.cuts == sent[1]:
+            # Received audio is published ``playout_delay`` later.
+            await asyncio.sleep(self._playout_delay)
+
+    async def _spoken(
+        self, sent: tuple[int, int], length: float = 0.0, at_least: int = 0
+    ) -> None:
+        """Return once the last queued line, ``sent``, has been spoken.
+
+        ``length`` is how long the queued lines are expected to take, on top of
+        ``speech_timeout``. Lines queued together can be further apart than the
+        silence that ends one, so with ``at_least`` frames of speech still
+        unheard the end is only taken after ``_LINES_GAP`` of silence.
+        """
+        voiced, cuts = sent
+        speech = self._speech
+        while speech.cuts == cuts:
+            await self._while_running(speech.ended.wait(), "the line did not end", length)
+            if speech.voiced <= voiced or speech.speaking:
+                # The silence ended an earlier line, or speech is being heard
+                # again: wait for its end.
+                speech.ended.clear()
+            elif speech.voiced < at_least and time.monotonic() - speech.last_voice < _LINES_GAP:
+                await asyncio.sleep(0.05)  # between two of the queued lines
+            else:
+                # The room is still hearing what the silence has not covered.
+                await asyncio.sleep(max(0.0, self._playout_delay - _SPEECH_GAP))
+                return
 
     async def wait_closed(self) -> None:
         """Wait until the performance is over.
@@ -666,13 +832,15 @@ class RealitaPerformer:
                 return failure
         return RealitaError("the performance has ended")
 
-    async def _while_running(self, wait: Awaitable[object], late: str) -> None:
+    async def _while_running(
+        self, wait: Awaitable[object], late: str, extra: float = 0.0
+    ) -> None:
         assert self._task is not None
         waiter = asyncio.ensure_future(wait)
         try:
             done, _ = await asyncio.wait(
                 [waiter, self._task],
-                timeout=self._speech_timeout,
+                timeout=self._speech_timeout + extra,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
@@ -743,6 +911,12 @@ class RealitaPerformer:
             limit=int((self._playout_delay + 4.0) * _AUDIO_FPS),
             on_drop=lambda: trace.count("audio_frames_dropped"),
         )
+
+        def mute() -> None:
+            audio.replace(_silent)
+            publisher.clear_audio()
+
+        self._mute = mute
         receiver: Receiver | None = None
         try:
             # A packet that lands after its picture was due is no use, so the
@@ -771,6 +945,7 @@ class RealitaPerformer:
                         asyncio.create_task(session.read()),
                         asyncio.create_task(session.presence()),
                         asyncio.create_task(receiver.read()),
+                        asyncio.create_task(receiver.watch()),
                         asyncio.create_task(receiver.decode_video()),
                         asyncio.create_task(video.run()),
                         asyncio.create_task(audio.run()),
@@ -799,6 +974,7 @@ class RealitaPerformer:
                         trace.mark("hub_session_closed")
         finally:
             self._stopping = True
+            self._mute = None
             if receiver is not None:
                 await receiver.close()
                 trace.mark("media_tap_stopped")

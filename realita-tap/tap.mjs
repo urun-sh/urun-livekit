@@ -8,22 +8,14 @@
 import { createInterface } from 'node:readline'
 import { joinRealtimeVideo, parseSessionMedia } from '@urun-sh/openai/realtime-video'
 import { ensureNodeWebRTC } from '@urun-sh/core/internal'
+import { AUDIO_RTP, EVENT, receiveOnThread, send, VIDEO_RTP } from './io.mjs'
 
 // stdout carries the records, so SDK logging goes to stderr.
 console.log = console.info = console.debug = console.warn = console.error
 
-const VIDEO_RTP = 1
-const AUDIO_RTP = 2
-const EVENT = 3
-
-function send(type, payload) {
-  const header = Buffer.alloc(5)
-  header.writeUInt8(type, 0)
-  header.writeUInt32BE(payload.length, 1)
-  process.stdout.write(Buffer.concat([header, payload]))
-}
-
 const event = (body) => send(EVENT, Buffer.from(JSON.stringify(body)))
+
+receiveOnThread()
 
 // RTCP PLI needs the receiver that owns a track, which the SDK does not expose.
 await ensureNodeWebRTC()

@@ -159,8 +159,10 @@ frame to the last reply sample LiveKit plays.
 ## Realita video performer (preview)
 
 `urun_livekit.realita` puts a Realita video performance into a LiveKit room as
-one participant with a camera and a microphone track, and speaks the lines you
-give it. It needs Node.js 22 or newer on `PATH`.
+one participant with a camera and a microphone track. It speaks the lines you
+give it, or, with `RealitaVoice`, the replies of a LiveKit `AgentSession` that
+listens to a participant and can be interrupted. It needs Node.js 22 or newer
+on `PATH`.
 
 ```sh
 pip install 'urun-livekit[realita]'
@@ -175,12 +177,11 @@ await performer.say("Hello, and welcome.")
 await performer.aclose()  # ends the session and frees its seat
 ```
 
-Limits: it is a preview whose API can change; it speaks fixed lines and does not
-listen, converse or support interruption. It is verified live at 1920x1080
+Limits: it is a preview whose API can change. It is verified live at 1920x1080
 (Realita's default) and at 1344x768 (`params={"vsr": False}`); one live 1080p
 run, on a 2 vCPU machine, froze the picture for 3 s. The
 [example](https://github.com/urun-sh/urun-livekit/tree/main/examples/realita)
-runs one performance from the command line.
+runs a performance from the command line and a conversation with a participant.
 
 ## Compatibility and license
 
