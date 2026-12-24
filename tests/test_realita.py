@@ -8,8 +8,11 @@ import time
 import numpy as np
 import pytest
 from aiohttp import web
+from examples.realita.converse import interrupt_on_speech
+from livekit.agents import Agent, AgentSession, APIConnectOptions, llm, vad
 
-from urun_livekit.realita import RealitaError, RealitaPerformer, _performer
+from urun_livekit import RealtimeModel
+from urun_livekit.realita import RealitaError, RealitaPerformer, RealitaVoice, _performer
 from urun_livekit.realita._media import H264Assembler, MediaClock, parse_rtp
 
 START = b"\x00\x00\x00\x01"
@@ -171,6 +174,9 @@ class Room:
                 callback("gone")
 
 
+RECEIVER = _performer.Receiver
+
+
 class Tap:
     """Stands in for the media tap: a picture arrives once the grant does."""
 
@@ -194,7 +200,7 @@ class Tap:
     async def read(self):
         await asyncio.Event().wait()
 
-    decode_video = read
+    decode_video = watch = read
 
     async def close(self):
         self.closed = True
@@ -316,6 +322,23 @@ async def test_a_lost_connection_releases_the_session_and_is_reported(tap, cause
         await asyncio.wait_for(hub.closed.wait(), 5)
         with pytest.raises(RealitaError, match=match):
             await show.say("one")
+
+    assert tap.instances[0].closed
+
+
+@pytest.mark.asyncio
+async def test_media_that_stops_ends_the_performance_and_the_line_waiting_on_it(tap, monkeypatch):
+    monkeypatch.setattr(_performer, "_MEDIA_GAP", 1)
+    monkeypatch.setattr(tap, "watch", RECEIVER.watch)
+    monkeypatch.setattr(tap, "_packets", 3, raising=False)
+    async with Hub() as hub:
+        show = performer(hub, speech_timeout=30)
+        await asyncio.wait_for(show.start(Room()), 10)
+        with pytest.raises(RealitaError, match="media stopped"):
+            await asyncio.wait_for(show.say("one"), 10)
+        with pytest.raises(RealitaError, match="media stopped"):
+            await show.wait_closed()
+        await asyncio.wait_for(hub.closed.wait(), 5)
 
     assert tap.instances[0].closed
 
@@ -481,3 +504,278 @@ async def test_a_playout_delay_of_several_seconds_drops_no_pictures(tap):
         await show.aclose()
 
     assert "video_frames_dropped" not in show.report()["counters"]
+
+
+class ScriptedLLM(llm.LLM):
+    """Answers every request with the same text."""
+
+    def __init__(self, reply):
+        super().__init__()
+        self.reply = reply
+
+    def chat(self, *, chat_ctx, tools=None, conn_options=APIConnectOptions(), **kwargs):
+        return ScriptedStream(self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options)
+
+
+class ScriptedStream(llm.LLMStream):
+    async def _run(self):
+        delta = llm.ChoiceDelta(role="assistant", content=self._llm.reply)
+        self._event_ch.send_nowait(llm.ChatChunk(id="reply", delta=delta))
+
+
+class Voiced(Agent):
+    def __init__(self, voice):
+        super().__init__(instructions="Answer.")
+        self._voice = voice
+
+    def tts_node(self, text, model_settings):
+        return self._voice.tts_node(text)
+
+
+REPLY = "The first sentence of the reply. And here is the second one, please."
+SENTENCES = ["The first sentence of the reply.", "And here is the second one, please."]
+
+
+def directions(hub):
+    return [e["events"][0] for e in hub.received if e["type"] == "input_stream.append"]
+
+
+async def until(condition):
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_session_speaks_through_realita_and_can_be_interrupted(tap):
+    async with Hub() as hub:
+        show = performer(hub)
+        await asyncio.wait_for(show.start(Room()), 10)
+        # Close whatever happens: the hub waits for the session to end.
+        try:
+            [leg] = tap.instances
+            voice = RealitaVoice(show)
+            async with AgentSession(llm=ScriptedLLM(REPLY), aec_warmup_duration=None) as session:
+                session.output.audio = voice
+                await session.start(Voiced(voice))
+
+                reply = session.generate_reply()
+                await until(lambda: len(directions(hub)) == 2)
+                assert [d["plan"][0]["say"] for d in directions(hub)] == SENTENCES
+                # The reply is not over until Realita has been heard to finish it.
+                await asyncio.sleep(0.1)
+                assert not reply.done()
+                # A pause after the first line does not end a reply of two.
+                now = time.monotonic()
+                leg.speech.push(np.full(960, 4000, np.int16), now)
+                leg.speech.push(np.zeros(960, np.int16), now + 1.3)
+                await asyncio.sleep(0.2)
+                assert not reply.done()
+                leg.speak()
+                await asyncio.wait_for(reply.wait_for_playout(), 10)
+                assert not reply.interrupted
+                assert session.history.items[-1].text_content == REPLY
+
+                reply = session.generate_reply()
+                await until(lambda: len(directions(hub)) == 4)
+                leg.speech.push(np.full(960, 4000, np.int16), 10.0)
+                await until(lambda: session.agent_state == "speaking")
+                await asyncio.wait_for(session.interrupt(), 10)
+                await until(lambda: len(directions(hub)) == 5)
+                assert directions(hub)[-1] == {"replace": True, "plan": [{"speech": "silent"}]}
+                assert reply.interrupted
+        finally:
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+class VoiceAgent(Hub):
+    """A local voice agent in a text-only session: the test says what it hears
+    and writes."""
+
+    async def _serve(self, request):
+        ws = self.ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "session.created"})
+        async for message in ws:
+            event = json.loads(message.data)
+            self.received.append(event)
+            if event["type"] == "session.update":
+                await ws.send_json({"type": "session.updated"})
+        return ws
+
+    async def reply(self, text):
+        item = {"id": "item_1", "type": "message", "role": "assistant"}
+        for event in (
+            {"type": "response.created", "response": {"id": "resp_1"}},
+            {"type": "response.output_item.added", "item": item},
+            {
+                "type": "response.content_part.added",
+                "item_id": "item_1",
+                "part": {"type": "output_text"},
+            },
+            {"type": "response.output_text.delta", "item_id": "item_1", "delta": text[:12]},
+            {"type": "response.output_text.delta", "item_id": "item_1", "delta": text[12:]},
+            {"type": "response.output_text.done", "item_id": "item_1", "text": text},
+            {"type": "response.output_item.done", "item": item},
+            {"type": "response.done", "response": {"id": "resp_1", "status": "completed"}},
+        ):
+            await self.ws.send_json(event)
+
+
+@pytest.mark.asyncio
+async def test_a_text_only_voice_agent_reply_is_spoken_by_realita_and_interrupted(tap):
+    async with Hub() as hub, VoiceAgent() as brain:
+        show = performer(hub)
+        await asyncio.wait_for(show.start(Room()), 10)
+        leg = tap.instances[0]
+        try:
+            voice = RealitaVoice(show)
+            model = RealtimeModel(api_key="k", base_url=brain.base_url, modalities=["text"])
+            async with AgentSession(llm=model, tts=voice.tts, aec_warmup_duration=None) as session:
+                session.output.audio = voice
+                replies, states = [], []
+                session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+                session.on("agent_state_changed", lambda ev: states.append(ev.new_state))
+                await asyncio.wait_for(session.start(Voiced(voice)), 10)
+                await until(lambda: brain.received)
+                update = brain.received[0]["session"]
+                assert update["output_modalities"] == ["text"]
+                assert update["instructions"] == "Answer."
+
+                await brain.reply(REPLY)
+                await until(lambda: len(directions(hub)) == 2)
+                assert [d["plan"][0]["say"] for d in directions(hub)] == SENTENCES
+                leg.speech.push(np.full(960, 4000, np.int16), 0.0)
+                await until(lambda: "speaking" in states)
+
+                # The reply is written in full; the caller talks over Realita.
+                await brain.ws.send_json({"type": "input_audio_buffer.speech_started"})
+                await until(lambda: replies[0].done())
+                assert replies[0].interrupted
+                await until(lambda: len(directions(hub)) == 3)
+                assert directions(hub)[-1] == {"replace": True, "plan": [{"speech": "silent"}]}
+        finally:
+            await model.aclose()
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+class VADOnCue(vad.VAD):
+    """Hears the caller start to speak when the test says so."""
+
+    def __init__(self):
+        super().__init__(capabilities=vad.VADCapabilities(update_interval=0.1))
+        self.cue = asyncio.Event()
+
+    def stream(self):
+        return VADStreamOnCue(self)
+
+
+class VADStreamOnCue(vad.VADStream):
+    async def _main_task(self):
+        await self._vad.cue.wait()
+        self._event_ch.send_nowait(
+            vad.VADEvent(
+                type=vad.VADEventType.START_OF_SPEECH,
+                samples_index=0,
+                timestamp=0.0,
+                speech_duration=0.2,
+                silence_duration=0.0,
+            )
+        )
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("warmup", "interrupted"), [(None, True), (0.5, True), (60.0, False)])
+async def test_the_converse_example_interrupts_before_the_voice_agent_hears(
+    tap, warmup, interrupted
+):
+    async with Hub() as hub, VoiceAgent() as brain:
+        show = performer(hub)
+        await asyncio.wait_for(show.start(Room()), 10)
+        leg = tap.instances[0]
+        try:
+            voice = RealitaVoice(show)
+            model = RealtimeModel(api_key="k", base_url=brain.base_url, modalities=["text"])
+            local = VADOnCue()
+            async with AgentSession(
+                llm=model, tts=voice.tts, vad=local, aec_warmup_duration=warmup
+            ) as session:
+                interrupt_on_speech(session)
+                session.output.audio = voice
+                replies, states, users = [], [], []
+                session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+                session.on("agent_state_changed", lambda ev: states.append(ev.new_state))
+                session.on("user_state_changed", lambda ev: users.append(ev.new_state))
+                await asyncio.wait_for(session.start(Voiced(voice)), 10)
+                await until(lambda: brain.received)
+
+                await brain.reply(REPLY)
+                await until(lambda: len(directions(hub)) == 2)
+                leg.speech.push(np.full(960, 4000, np.int16), 0.0)
+                await until(lambda: "speaking" in states)
+
+                # The voice agent never sends speech_started here.
+                local.cue.set()
+                await until(lambda: "speaking" in users)
+                if interrupted:
+                    await until(lambda: len(directions(hub)) == 3)
+                    assert replies[0].interrupted
+                    assert directions(hub)[-1]["replace"]
+                else:
+                    await asyncio.sleep(0.2)
+                    assert not replies[0].interrupted
+                    assert len(directions(hub)) == 2
+        finally:
+            await model.aclose()
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_drops_a_line_waiting_for_the_one_before_it(tap):
+    async with Hub() as hub:
+        show = performer(hub)
+        await asyncio.wait_for(show.start(Room()), 10)
+        try:
+            lines = [asyncio.create_task(show.say(text)) for text in ("One.", "Two.")]
+            await until(lambda: directions(hub))
+            await show.interrupt()
+            await asyncio.wait_for(asyncio.gather(*lines), 10)
+            await until(lambda: len(directions(hub)) == 2)
+            assert [d["plan"][0].get("say") for d in directions(hub)] == ["One.", None]
+        finally:
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+@pytest.mark.asyncio
+async def test_say_returns_only_once_the_room_has_heard_the_line(tap):
+    async with Hub() as hub:
+        show = performer(hub, playout_delay=1.6)
+        await asyncio.wait_for(show.start(Room()), 10)
+        try:
+            line = asyncio.create_task(show.say("One."))
+            await until(lambda: directions(hub))
+            tap.instances[0].speak()
+            # 1.6 s until the room hears it start, 0.4 s more of its tail.
+            await asyncio.sleep(1.8)
+            assert not line.done()
+            await asyncio.wait_for(line, 10)
+        finally:
+            await asyncio.wait_for(show.aclose(), 10)
+
+
+def test_interrupted_speech_stays_muted_until_it_stops_and_a_new_line_is_sent():
+    meter = _performer.SpeechMeter(_performer.Trace())
+    loud, quiet = np.full(960, 4000, np.int16), np.zeros(960, np.int16)
+    meter.push(loud, 100.0)
+    meter.cut(100.0)
+    # A pause between words before Realita can have taken the interruption.
+    meter.push(quiet, 100.1)
+    meter.push(quiet, 100.6)
+    meter.resume()
+    assert meter.cutting
+    meter.push(loud, 100.9)
+    meter.push(quiet, 101.0)
+    assert meter.cutting and not meter.speaking
+    meter.push(quiet, 101.4)
+    assert not meter.cutting

@@ -1294,7 +1294,11 @@ async def test_the_reply_text_streamed_twice_by_the_server_is_published_once() -
     `response.output_text.delta` and as `response.output_audio_transcript.delta`,
     interleaved; the reply's text is the audio transcript alone."""
     generations, _item = _reply_generation()
-    session = _SessionDouble(_current_generation=generations, _transcript_delta_items=set())
+    session = _SessionDouble(
+        _current_generation=generations,
+        _transcript_delta_items=set(),
+        _opts=SimpleNamespace(text_only=False),
+    )
 
     pieces = _feed(
         session,
@@ -1343,6 +1347,7 @@ async def test_a_configured_session_is_ready_on_session_updated_not_session_crea
             _instructions=instructions,
             _tools=llm.ToolContext.empty(),
             _tool_choice=None,
+            _opts=SimpleNamespace(text_only=False),
         )
 
     configured, bare = _session(INSTRUCTIONS), _session(None)

@@ -84,18 +84,92 @@ finally:
 
 The room is yours: the performer publishes into it and never connects or
 disconnects it. `wait_closed()` returns after `aclose()` and raises
-`RealitaError` if the performance fails on its own. A performer runs one
-performance.
+`RealitaError` if the performance fails on its own, for example when no media
+has arrived for 5 s. A performer runs one performance. `interrupt()` stops what
+is being spoken.
+
+## Talk with it
+
+`converse.py` listens to one participant and answers through Realita. uRun's
+voice agent (the `voice-agent` realtime session) hears them, detects the end of
+their turn and writes the reply as text; each sentence goes to Realita as a
+spoken direction. Realita generates the speech from that text, so it is the only
+voice.
+
+```sh
+pip install 'urun-livekit[realita]'
+
+python -m urun_livekit.examples.realita.converse \
+  --reference-image performer.png \
+  --prompt "A friendly host in a bright studio, looking at the camera." \
+  --trace trace.json
+```
+
+It takes the same environment as above, listens to the first participant who
+joins (or `--caller IDENTITY`) and never to its own track. It runs until that
+participant leaves or you stop it. Participants should use echo cancellation or
+headphones, as browsers do by default: speech from their speakers that reaches
+their microphone interrupts the reply.
+
+Speaking over a reply interrupts it: the published audio goes silent and Realita
+is told to drop the sentences it has not spoken. It takes that on its next
+chunk, so the picture keeps talking a little longer. An interrupted reply is not
+resumed.
+
+`converse.py` interrupts when its own voice activity detector (Silero, on the
+caller's track) hears speech start. The voice agent also reports
+`speech_started`, but that can arrive several seconds into the caller's speech,
+and with a realtime model that detects turns LiveKit acts on nothing else. A
+noise the detector takes for speech also cuts the reply.
+
+In your own agent, `RealitaVoice` is the session's audio output and its
+`tts_node`, and `RealtimeModel(modalities=["text"])` makes the voice agent reply
+in text:
+
+```python
+from livekit.agents import Agent, AgentSession, room_io
+from urun_livekit import RealtimeModel
+from urun_livekit.realita import RealitaPerformer, RealitaVoice
+
+voice = RealitaVoice(performer)  # performer already started
+
+
+class Host(Agent):
+    def tts_node(self, text, model_settings):
+        return voice.tts_node(text)
+
+
+session = AgentSession(llm=RealtimeModel(modalities=["text"]), tts=voice.tts)
+session.output.audio = voice
+await session.start(
+    Host(instructions="..."),
+    room=room,
+    # Synchronised transcription would follow the silent frames.
+    room_options=room_io.RoomOptions(
+        audio_output=False,
+        text_output=room_io.TextOutputOptions(sync_transcription=False),
+    ),
+)
+```
+
+This session interrupts on the model's `speech_started` alone. To interrupt as
+soon as your process hears the caller, give the session a `vad` and call
+`session.interrupt()` when `user_state_changed` reports `speaking`, as
+`interrupt_on_speech` in `converse.py` does.
+
+A session with its own STT and LLM instead of a realtime model works too; it
+needs `tts=voice.tts` only for `session.say()`.
 
 ## Limits
 
 - It is a preview: the API can change between releases.
-- It speaks fixed lines. It does not listen to the room, hold a conversation or
-  support interruption.
 - It is verified against a live Realita performance at the default 1920x1080
   and at 1344x768 (`params={"vsr": False}`). One live 1080p run, on a 2 vCPU
   machine, froze the picture for 3 s. Loss handling is since checked by
   replaying captured media, not by another live 1080p run.
+- A conversation is verified by one live run at 1344x768. The caller waited 4.9 to
+  13 s for each reply: the first sentence reached Realita 1.6 to 7.5 s after the
+  caller stopped, and Realita took 2.8 to 5.4 s to start speaking it.
 - A video packet that is lost and not retransmitted within `playout_delay`
   freezes the picture until the next keyframe.
 - It needs Node.js 22 or newer.
@@ -104,21 +178,18 @@ performance.
   recovery time drops pictures.
 - Realita can repeat the end of a line. The performer publishes the performance
   as it arrives and does not correct it.
-- A line's end is detected from 1.2 s of silence in the received audio.
+- A line's end is detected from 1.2 s of silence in the received audio. A
+  reply of several sentences also ends only once enough speech has been heard
+  for its words, or after 4 s of silence.
+- After an interruption, the chat history keeps as many words as 2.5 words a
+  second puts before it; it is an estimate, not what was heard.
+- The voice agent does not know what Realita has said aloud. Its own history
+  keeps the whole text of an interrupted reply, and it cannot recognise an echo
+  of Realita's voice: the caller's client has to cancel it.
+- LiveKit's AEC warm-up (`aec_warmup_duration`, 3 s by default) applies to the
+  first reply: the caller cannot interrupt during it.
 - Video is decoded and re-encoded in software on the machine that runs it.
 
-## Toward conversation
-
-Realita generates speech itself from the text of a direction, so a voice agent
-does not need a separate text-to-speech service:
-
-1. Transcribe participants in the agent process (`urun_livekit.STT`).
-2. Send the language model's reply sentence by sentence as `speak` directions on
-   the open session.
-3. On interruption, append a direction with `replace: true` to discard queued
-   lines. Speech already generated still plays; how long that takes has to be
-   measured on a live performance.
-
 An agent that brings its own voice needs Realita's audio-driven mode
-(`input_audio_buffer.append`) instead, which is a different input path with its
-own latency to measure.
+(`input_audio_buffer.append`), which is a different input path; the performer
+does not support it.
