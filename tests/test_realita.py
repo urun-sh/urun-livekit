@@ -584,6 +584,14 @@ async def test_an_agent_session_speaks_through_realita_and_can_be_interrupted(ta
                 await until(lambda: len(directions(hub)) == 5)
                 assert directions(hub)[-1] == {"replace": True, "plan": [{"speech": "silent"}]}
                 assert reply.interrupted
+
+                # Realita mutes what follows a silent replace until a line replaces it.
+                session.generate_reply()
+                await until(lambda: len(directions(hub)) == 7)
+                assert directions(hub)[5:] == [
+                    {"replace": True, "plan": [{"speech": "speak", "say": SENTENCES[0]}]},
+                    {"replace": False, "plan": [{"speech": "speak", "say": SENTENCES[1]}]},
+                ]
         finally:
             await asyncio.wait_for(show.aclose(), 10)
 

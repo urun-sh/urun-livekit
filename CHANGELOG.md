@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a reply sent to the Realita performer right after an interruption is
+  heard. Realita spoke it with the sound muted.
+
 ## 0.3.0
 
 - `RealtimeModel(modalities=["text"])` takes the voice agent's replies as text,
