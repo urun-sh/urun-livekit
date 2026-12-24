@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - Fix: a reply sent to the Realita performer right after an interruption is
   heard. Realita spoke it with the sound muted.
