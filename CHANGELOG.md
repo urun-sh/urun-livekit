@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Preview: `RealitaPerformer(lip_sync=True)` moves the performer's lips to the
+  audio of an `AgentSession`, such as the voice agent's own voice, instead of
+  generating speech from the reply's text. `RealitaVoice` passes the audio on.
+  `converse.py` takes `--lip-sync`. The default is unchanged.
+
 ## 0.3.1
 
 - Fix: a reply sent to the Realita performer right after an interruption is

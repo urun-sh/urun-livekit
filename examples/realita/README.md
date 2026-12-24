@@ -160,10 +160,52 @@ soon as your process hears the caller, give the session a `vad` and call
 A session with its own STT and LLM instead of a realtime model works too; it
 needs `tts=voice.tts` only for `session.say()`.
 
+## The voice agent's own voice
+
+By default Realita generates the speech, from text. With `lip_sync=True` it moves
+the performer's lips to the voice agent's speech instead (Realita's `refa2v`
+mode). Realita then does not wait for a sentence to be written and generates no
+sound, so a reply starts sooner. The voice is the voice agent's, not one that
+Realita matched to the picture.
+
+```sh
+python -m urun_livekit.examples.realita.converse --lip-sync \
+  --params '{"resolution": "864x480"}' --playout-delay 0.2 \
+  --reference-image performer.png \
+  --prompt "A friendly host in a bright studio, looking at the camera."
+```
+
+In your own agent the session keeps its audio replies and needs no `tts_node`:
+
+```python
+performer = RealitaPerformer(..., lip_sync=True, params={"resolution": "864x480"})
+
+session = AgentSession(llm=RealtimeModel())
+session.output.audio = RealitaVoice(performer)  # performer already started
+await session.start(
+    Agent(instructions="..."),
+    room=room,
+    room_options=room_io.RoomOptions(audio_output=False),
+)
+```
+
+- It has been checked against a local stand-in for Realita, not in a live
+  performance.
+- Use a 480p size. At 1344x768 Realita can fall behind realtime in this mode.
+- After an interruption the published audio goes silent at once, but the lips
+  can move for up to 3 s longer: the performer sends audio up to 1.2 s ahead, and
+  Realita plays what it has. The next reply waits for that to end.
+- The voice agent's audio has to arrive at realtime or faster, about 70 KB/s on
+  its connection. When it is late, the reply has a hole in it.
+- `RealitaPerformer.say()` raises, and `converse.py` gives no greeting: speak
+  first.
+- A session with its own STT, LLM and TTS works too: Realita moves the lips to
+  its TTS.
+
 ## Reply time
 
 The time from the caller falling silent to Realita's voice in the room adds up
-from these steps, each measured on its own at 1344x768:
+from these steps, each measured on its own at 1344x768 without `lip_sync`:
 
 | Step | Seconds |
 | --- | --- |
@@ -178,7 +220,7 @@ By that sum most replies take 4 to 5 s; no live call has confirmed it. The
 lowest values already add up to 3.1 s, so do not plan on a reply under 3 s at
 this size.
 
-Two settings shorten it:
+Three settings shorten it:
 
 - `playout_delay=0.2` takes off 0.3 s. It leaves less time to recover a lost
   video packet, so use it where the network to uRun is short and clean.
@@ -186,6 +228,8 @@ Two settings shorten it:
   time. Realita upscales the picture to 1080p unless `vsr` is `False`; it is
   softer than one generated at 1344x768. The performer has not been run live at
   this size.
+- `lip_sync=True` takes off the wait for a sentence, the second chunk and the
+  silence at the start of the generated sound.
 
 The caller's audio has to reach the voice agent steadily. A connection that
 holds it up for a second sounds like a pause: the voice agent can take it for the
@@ -209,18 +253,15 @@ end of the turn, or end the turn late.
   recovery time drops pictures.
 - Realita can repeat the end of a line. The performer publishes the performance
   as it arrives and does not correct it.
-- A line's end is detected from 1.2 s of silence in the received audio. A
-  reply of several sentences also ends only once enough speech has been heard
-  for its words, or after 4 s of silence.
-- After an interruption, the chat history keeps as many words as 2.5 words a
-  second puts before it; it is an estimate, not what was heard.
+- Without `lip_sync`, a line's end is detected from 1.2 s of silence in the
+  received audio. A reply of several sentences also ends only once enough speech
+  has been heard for its words, or after 4 s of silence.
+- Without `lip_sync`, the chat history of an interrupted reply keeps as many
+  words as 2.5 words a second puts before the interruption; it is an estimate,
+  not what was heard.
 - The voice agent does not know what Realita has said aloud. Its own history
   keeps the whole text of an interrupted reply, and it cannot recognise an echo
   of Realita's voice: the caller's client has to cancel it.
 - LiveKit's AEC warm-up (`aec_warmup_duration`, 3 s by default) applies to the
   first reply: the caller cannot interrupt during it.
 - Video is decoded and re-encoded in software on the machine that runs it.
-
-An agent that brings its own voice needs Realita's audio-driven mode
-(`input_audio_buffer.append`), which is a different input path; the performer
-does not support it.

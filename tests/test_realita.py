@@ -1,6 +1,7 @@
 """Offline tests for the Realita performer: a local hub, a fake room, no media tap."""
 
 import asyncio
+import base64
 import json
 import struct
 import time
@@ -787,3 +788,131 @@ def test_interrupted_speech_stays_muted_until_it_stops_and_a_new_line_is_sent():
     assert meter.cutting and not meter.speaking
     meter.push(quiet, 101.4)
     assert not meter.cutting
+
+
+CHUNK = 17 / 24  # seconds of audio Realita takes at a time
+
+
+class LipSyncHub(Hub):
+    """Takes the audio it is sent as Realita does: a chunk at a time, on its own
+    clock, with silence for the samples that are not there yet."""
+
+    def __init__(self):
+        super().__init__()
+        self.waiting = bytearray()
+        self.played = bytearray()
+        self.lead = 0.0
+
+    async def perform(self, speech):
+        size = round(CHUNK * 24000) * 2
+        at = time.monotonic()
+        while True:
+            events, self.received = self.received, []
+            for event in events:
+                if event["type"] == "input_audio_buffer.append":
+                    self.waiting += base64.b64decode(event["audio"])
+                else:
+                    self.received.append(event)
+            self.lead = max(self.lead, len(self.waiting) / 48000)
+            chunk = bytes(self.waiting[:size]).ljust(size, b"\0")
+            del self.waiting[:size]
+            self.played += chunk
+            for offset in range(0, size, 960):
+                await asyncio.sleep(max(0.0, at + offset / 48000 - time.monotonic()))
+                speech.push(np.frombuffer(chunk[offset : offset + 960], np.int16), time.monotonic())
+            at += CHUNK
+
+
+def tone(seconds, level):
+    """A sound with no silent sample, so that a hole in it shows."""
+    return np.full(round(seconds * 24000), level, np.int16).tobytes()
+
+
+class SpokenAgent(VoiceAgent):
+    """A voice agent that speaks its replies, ``pace`` times as fast as realtime."""
+
+    async def speak(self, number, pcm, pace):
+        item = {"id": f"item_{number}", "type": "message", "role": "assistant"}
+        ids = {"response_id": f"resp_{number}", "item_id": item["id"]}
+        part = {"type": "response.content_part.added", **ids, "part": {"type": "audio"}}
+        await self.ws.send_json({"type": "response.created", "response": {"id": f"resp_{number}"}})
+        await self.ws.send_json({"type": "response.output_item.added", "item": item})
+        await self.ws.send_json(part)
+        for offset in range(0, len(pcm), 3840):  # 80 ms
+            piece = base64.b64encode(pcm[offset : offset + 3840]).decode()
+            await self.ws.send_json({"type": "response.output_audio.delta", **ids, "delta": piece})
+            await asyncio.sleep(0.08 / pace)
+        text = {"type": "response.output_audio_transcript.done", **ids, "transcript": REPLY}
+        await self.ws.send_json(text)
+        done = {"id": f"resp_{number}", "status": "completed"}
+        await self.ws.send_json({"type": "response.output_item.done", "item": item})
+        await self.ws.send_json({"type": "response.done", "response": done})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pace", [1.05, 50])
+async def test_lip_sync_drives_realita_with_the_voice_agents_audio(tap, pace):
+    async with LipSyncHub() as hub, SpokenAgent() as brain:
+        show = performer(hub, lip_sync=True, playout_delay=0.2, params={"resolution": "864x480"})
+        await asyncio.wait_for(show.start(Room()), 10)
+        params = hub.received[0]["session"]["params"]
+        assert (params["mode"], params["resolution"]) == ("refa2v", "864x480")
+        realita = asyncio.create_task(hub.perform(tap.instances[0].speech))
+        model = RealtimeModel(api_key="k", base_url=brain.base_url)
+        try:
+            with pytest.raises(RealitaError, match="audio, not text"):
+                await show.say("Hello.")
+            async with AgentSession(llm=model, aec_warmup_duration=None) as session:
+                session.output.audio = RealitaVoice(show)
+                replies = []
+                session.on("speech_created", lambda ev: replies.append(ev.speech_handle))
+                await asyncio.wait_for(session.start(Agent(instructions="Answer.")), 10)
+                await until(lambda: brain.received)
+
+                # A whole reply: heard complete, in order and without a hole.
+                first = tone(3.03, 4000)
+                await brain.speak(1, first, pace)
+                await until(lambda: replies)
+                await asyncio.wait_for(replies[0].wait_for_playout(), 10)
+                assert not replies[0].interrupted
+                assert session.history.items[-1].text_content == REPLY
+                assert bytes(hub.played).strip(b"\0") == first.strip(b"\0")
+                assert not show._speech.speaking
+
+                # The caller talks over the second one: little more of it is played.
+                hub.played.clear()
+                speaking = asyncio.create_task(brain.speak(2, tone(6, 5000), pace))
+                await until(lambda: show._speech.speaking)
+                await brain.ws.send_json({"type": "input_audio_buffer.speech_started"})
+                await until(lambda: len(replies) == 2 and replies[1].done())
+                assert replies[1].interrupted
+                speaking.cancel()
+                done = {"id": "resp_2", "status": "cancelled"}
+                await brain.ws.send_json({"type": "response.done", "response": done})
+
+                # The reply after it is heard from its first sample.
+                cuts = show._speech.cuts
+                heard = []
+                push = show._speech.push
+
+                def listen(pcm, now):
+                    push(pcm, now)
+                    if not show._speech.cutting and pcm.any():
+                        heard.append(pcm.copy())
+
+                show._speech.push = listen
+                last = tone(1.5, 6000)
+                await brain.speak(3, last, pace)
+                await until(lambda: len(replies) == 3)
+                await asyncio.wait_for(replies[2].wait_for_playout(), 10)
+                assert not replies[2].interrupted
+                assert show._speech.cuts == cuts
+                assert np.concatenate(heard).tobytes().strip(b"\0") == last
+                # What was sent cannot be taken back, so little is sent ahead.
+                interrupted = np.frombuffer(bytes(hub.played), np.int16) == 5000
+                assert interrupted.sum() / 24000 < 2.5
+                assert not directions(hub)
+        finally:
+            realita.cancel()
+            await model.aclose()
+            await asyncio.wait_for(show.aclose(), 10)

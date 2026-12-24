@@ -67,6 +67,16 @@ _CUT_QUIET = 0.3
 # Seconds without a packet on either track after which the media has stopped:
 # Realita sends both all the time, silent or not.
 _MEDIA_GAP = 5
+# lip_sync: Realita takes the audio that drives it as 24 kHz mono PCM16, one
+# 17-frame chunk at a time, and plays silence for samples that are not there yet.
+_DRIVE_RATE = 24000
+_DRIVE_CHUNK = 17 / 24
+# How far ahead of realtime that audio is sent: enough for the next chunk and a
+# late packet. What has been sent cannot be taken back after an interruption.
+_DRIVE_LEAD = 1.2
+# Silence sent after an interruption, so that the meter hears where the old
+# speech ends (_CUT_QUIET) before a new reply starts.
+_DRIVE_GAP = 0.6
 
 
 class RealitaError(RuntimeError):
@@ -227,6 +237,7 @@ class SpeechMeter:
         self.cuts = 0
         self.cutting = False
         self._cut_at = 0.0
+        self._cut_min = _CUT_MIN
         self._quiet_since: float | None = None
         self._quiet = False
         self._resume = False
@@ -235,10 +246,12 @@ class SpeechMeter:
         self.started.clear()
         self.ended.clear()
 
-    def cut(self, now: float) -> None:
+    def cut(self, now: float, ahead: float = 0.0) -> None:
+        """Mute from ``now``; ``ahead`` seconds of the old speech are still to come."""
         self.cuts += 1
         self.cutting = True
         self._cut_at = now
+        self._cut_min = _CUT_MIN + ahead
         self._quiet_since = None
         self._quiet = self._resume = False
         self.speaking = False
@@ -263,6 +276,10 @@ class SpeechMeter:
                 self._trace.mark("speech_start")
                 self.started.set()
         elif self.speaking and now - self.last_voice >= _SPEECH_GAP:
+            self.end(now)
+
+    def end(self, now: float) -> None:
+        if self.speaking:
             self.speaking = False
             self._trace.mark("speech_end", last_voice_ago=round(now - self.last_voice, 2))
             self.ended.set()
@@ -273,7 +290,7 @@ class SpeechMeter:
         if rms >= _SPEECH_RMS:
             self.last_voice = now
             self._quiet_since = None
-        elif now - self._cut_at < _CUT_MIN:
+        elif now - self._cut_at < self._cut_min:
             self._quiet_since = None
         elif self._quiet_since is None:
             self._quiet_since = now
@@ -564,6 +581,12 @@ class HubSession:
         self._cut = True
         await self._direct(True, {"speech": "silent"})
 
+    async def drive(self, pcm: bytes) -> None:
+        """Send audio for the performance to speak, as 24 kHz mono PCM16."""
+        await self._ws.send_json(
+            {"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()}
+        )
+
     async def _direct(self, replace: bool, entry: dict[str, str]) -> None:
         await self._ws.send_json(
             {
@@ -622,6 +645,12 @@ class RealitaPerformer:
     :class:`RealitaVoice` makes it the voice of an agent that does.
     Needs Node.js 22 or newer on ``PATH``.
 
+    With ``lip_sync=True`` the performer has no voice of its own: it speaks the
+    audio that :class:`RealitaVoice` passes on from the agent, and :meth:`say`
+    raises. Realita does not wait for a sentence to be written, so a reply
+    starts sooner. Use a 480p resolution with it, for example
+    ``params={"resolution": "864x480"}``.
+
     Args:
         reference_image: Who performs: an image file, an https URL or a data URL.
         prompt: How they perform (Realita's ``global_prompt``).
@@ -635,6 +664,8 @@ class RealitaPerformer:
         speech_timeout: Seconds a line may take to start, and again to end.
         playout_delay: Seconds of media held back to keep both tracks in sync
             and to wait for retransmitted video. It adds that much latency.
+        lip_sync: Speak the agent's audio instead of generating speech from text
+            (Realita's ``refa2v`` mode).
         video_bitrate: Upper bound for the published video, in bits per second.
         node: The Node.js executable that runs the media tap.
     """
@@ -652,6 +683,7 @@ class RealitaPerformer:
         ready_timeout: float = 60.0,
         speech_timeout: float = 30.0,
         playout_delay: float = 0.5,
+        lip_sync: bool = False,
         video_bitrate: int = 3_000_000,
         node: str = "node",
     ) -> None:
@@ -667,6 +699,11 @@ class RealitaPerformer:
             "global_prompt": prompt,
             **(params or {}),
         }
+        if lip_sync:
+            self._params["mode"] = "refa2v"
+        self._lip_sync = lip_sync
+        # When the audio sent to a lip_sync performance runs out, at realtime.
+        self._driven_until = 0.0
         self._queue_timeout = queue_timeout
         self._ready_timeout = ready_timeout
         self._speech_timeout = speech_timeout
@@ -735,11 +772,16 @@ class RealitaPerformer:
         session = self._session
         if session is None or self._mute is None or not self._ready.is_set():
             return
-        self._speech.cut(time.monotonic())
+        now = time.monotonic()
+        ahead = max(0.0, self._driven_until - now)
+        self._speech.cut(now, ahead)
         self._mute()
         self._trace.mark("interrupted")
         try:
-            await session.cut()
+            if self._lip_sync:
+                await self._send_audio(bytes(int(_DRIVE_GAP * _DRIVE_RATE) * 2))
+            else:
+                await session.cut()
         except ConnectionError as error:
             raise RealitaError(f"the interruption could not be sent: {error}") from error
 
@@ -748,19 +790,43 @@ class RealitaPerformer:
 
         Returns what :meth:`_started` and :meth:`_spoken` need to wait for it.
         """
+        if self._lip_sync:
+            raise RealitaError("a lip_sync performer speaks audio, not text: use RealitaVoice")
+        session, sent = self._expect("line_sent")
+        try:
+            await session.say(line)
+        except ConnectionError as error:
+            raise RealitaError(f"the line could not be sent: {error}") from error
+        return sent
+
+    def _expect(self, mark: str) -> tuple[HubSession, tuple[int, int]]:
+        """Listen for new speech; returns the session to send it to and what
+        waiting for it needs."""
         if self._task is None or not self._ready.is_set():
             raise RealitaError("start() the performance first")
         if self._task.done() or self._session is None:
             raise self._ended()
         self._speech.resume()
         self._speech.arm()
-        sent = (self._speech.voiced, self._speech.cuts)
-        self._trace.mark("line_sent")
+        self._trace.mark(mark)
+        return self._session, (self._speech.voiced, self._speech.cuts)
+
+    async def _drive(self, pcm: bytes) -> None:
+        """Send a piece of the agent's audio, at most ``_DRIVE_LEAD`` ahead."""
+        early = self._driven_until - time.monotonic() - _DRIVE_LEAD
+        if early > 0:
+            await asyncio.sleep(early)
         try:
-            await self._session.say(line)
+            await self._send_audio(pcm)
         except ConnectionError as error:
-            raise RealitaError(f"the line could not be sent: {error}") from error
-        return sent
+            raise RealitaError(f"the audio could not be sent: {error}") from error
+
+    async def _send_audio(self, pcm: bytes) -> None:
+        if self._session is None or self._task is None or self._task.done():
+            raise self._ended()
+        length = len(pcm) / 2 / _DRIVE_RATE
+        self._driven_until = max(self._driven_until, time.monotonic()) + length
+        await self._session.drive(pcm)
 
     async def _started(self, sent: tuple[int, int]) -> None:
         """Return once the room hears speech, or the line is interrupted."""
@@ -794,6 +860,22 @@ class RealitaPerformer:
                 # The room is still hearing what the silence has not covered.
                 await asyncio.sleep(max(0.0, self._playout_delay - _SPEECH_GAP))
                 return
+
+    async def _heard(self, sent: tuple[int, int], until: float) -> None:
+        """Return once the room has heard audio that ends at ``until``.
+
+        The length of driven speech is known, so its end needs no long silence.
+        """
+        speech = self._speech
+        while speech.cuts == sent[1]:
+            if self._task is None or self._task.done():
+                raise self._ended()
+            now = time.monotonic()
+            quiet_at = speech.last_voice + self._playout_delay + _CUT_QUIET
+            if now >= until and now >= quiet_at:
+                speech.end(now)
+                return
+            await asyncio.sleep(min(0.5, max(until, quiet_at) - now))
 
     async def wait_closed(self) -> None:
         """Wait until the performance is over.

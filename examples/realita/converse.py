@@ -5,8 +5,9 @@
 """Talk with a Realita performer in a LiveKit room.
 
 One participant speaks; uRun's voice agent hears them, ends their turn and
-writes the reply as text, and Realita speaks it. Speaking over the reply
-interrupts it, as soon as this process hears the speech start.
+writes the reply as text, and Realita speaks it. With ``--lip-sync`` the voice
+agent speaks the reply itself and Realita moves the lips to it. Speaking over
+the reply interrupts it, as soon as this process hears the speech start.
 
 Environment: URUN_API_KEY, LIVEKIT_URL, LIVEKIT_TOKEN (a short-lived token for
 one room that may publish; this program never needs the LiveKit API secret).
@@ -95,12 +96,18 @@ async def run(args: argparse.Namespace) -> None:
         base_url=args.base_url,
         queue_timeout=args.queue_timeout,
         playout_delay=args.playout_delay,
+        lip_sync=args.lip_sync,
         node=args.node,
     )
     voice = RealitaVoice(performer)
-    # The voice agent replies in text only: Realita is the only voice. The VAD
-    # here only interrupts; the voice agent still ends the caller's turns.
-    model = RealtimeModel(api_key=key, base_url=args.base_url, modalities=["text"])
+    # The voice agent replies in text only: Realita is the only voice. With
+    # --lip-sync the voice agent speaks. The VAD here only interrupts; the voice
+    # agent still ends the caller's turns.
+    model = RealtimeModel(
+        api_key=key,
+        base_url=args.base_url,
+        modalities=["audio", "text"] if args.lip_sync else ["text"],
+    )
     session = AgentSession(
         llm=model,
         tts=voice.tts,
@@ -148,13 +155,14 @@ async def run(args: argparse.Namespace) -> None:
         # own published track.
         # Text is published as it is written: pacing it by the audio output would
         # follow the silent frames, and overrule what RealitaVoice says was heard.
+        # With --lip-sync the frames are the reply's sound, so it is paced.
         await session.start(
             host,
             room=room,
             room_options=room_io.RoomOptions(
                 participant_identity=args.caller or NOT_GIVEN,
                 audio_output=False,
-                text_output=room_io.TextOutputOptions(sync_transcription=False),
+                text_output=room_io.TextOutputOptions(sync_transcription=args.lip_sync),
             ),
         )
         # Until the caller leaves or the performance ends.
@@ -179,7 +187,9 @@ async def run(args: argparse.Namespace) -> None:
                 # The caller is in the room and the voice agent can hear them.
                 ready.result()
                 record("ready")
-                session.say(GREETING)
+                # Without a TTS the voice agent has no way to say a fixed line.
+                if not args.lip_sync:
+                    session.say(GREETING)
                 await asyncio.wait([closed, performing], return_when=asyncio.FIRST_COMPLETED)
             if performing.done():
                 performing.result()
@@ -209,6 +219,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default=DEFAULT_MODEL, help="the Realita model")
     p.add_argument("--queue-timeout", type=float, default=60.0)
     p.add_argument("--playout-delay", type=float, default=0.5)
+    p.add_argument(
+        "--lip-sync",
+        action="store_true",
+        help="the voice agent speaks and Realita moves the lips to it",
+    )
     p.add_argument("--node", default="node", help="Node.js 22+ executable for the media tap")
     p.add_argument("--trace", type=Path, help="write timings and the conversation to this file")
     return p
