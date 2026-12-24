@@ -4,20 +4,23 @@ What a human runs after a release to prove the published artifact is the
 tested artifact. The release workflow already verifies the publish in CI;
 this is the independent check from outside, against the public registries.
 
-## Step 1 — create the release tag (human only)
+## Step 1 — the release tag (pr-shepherd, no person)
 
-Create and push the `v*` tag on reviewed `main`, with the tag version
-matching `pyproject.toml` exactly (for example `v0.2.0`):
+pr-shepherd creates the `v<version>` tag; nobody creates, moves or deletes it
+by hand. When the version bump in `pyproject.toml` (`project.version`) merges
+to `main`, its release pass cuts `v<version>` on the commit that set that
+version, and the tag push triggers the release workflow. Merging the bump is
+the release decision: a PyPI publish cannot be undone.
+
+If the tag is missing after the bump merged, read the pr-shepherd summary's
+`errors` for `urun-sh/urun-livekit release tag: ...`. A repo hold stops the
+pass. Check the tag:
 
 ```sh
-git tag -a v0.2.0 <reviewed-main-sha> -m "v0.2.0"
-git push origin v0.2.0
+gh api repos/urun-sh/urun-livekit/git/ref/tags/v0.3.0 --jq .object.sha
 ```
 
-No bot can do this step. The repository's `release tags` ruleset protects
-`v*` tag creation, update and deletion and its bypass list is empty, so no
-actor — automation included — can create or move a release tag outside
-repository rules. The push triggers the tag-driven release workflow.
+The `release tags` ruleset protects `v*.*.*` creation, update and deletion.
 
 ## Step 2 — wait for the release workflow
 
