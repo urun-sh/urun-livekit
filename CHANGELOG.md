@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - `RealtimeModel(modalities=["text"])` takes the voice agent's replies as text,
   for an `AgentSession` that voices them itself. The session still hears the

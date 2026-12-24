@@ -167,6 +167,9 @@ needs `tts=voice.tts` only for `session.say()`.
   and at 1344x768 (`params={"vsr": False}`). One live 1080p run, on a 2 vCPU
   machine, froze the picture for 3 s. Loss handling is since checked by
   replaying captured media, not by another live 1080p run.
+- A conversation is verified by one live run at 1344x768. The caller waited 4.9 to
+  13 s for each reply: the first sentence reached Realita 1.6 to 7.5 s after the
+  caller stopped, and Realita took 2.8 to 5.4 s to start speaking it.
 - A video packet that is lost and not retransmitted within `playout_delay`
   freezes the picture until the next keyframe.
 - It needs Node.js 22 or newer.
