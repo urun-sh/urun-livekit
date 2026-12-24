@@ -511,6 +511,7 @@ class HubSession:
         self._trace = trace
         self._params = params
         self._on_media = on_media
+        self._cut = False  # whether the last entry sent was a cut
         self.created = asyncio.Event()
         self.media = asyncio.Event()
 
@@ -553,10 +554,14 @@ class HubSession:
             await self._ws.send_json({"type": "session.presence"})
 
     async def say(self, line: str) -> None:
-        await self._direct(False, {"speech": "speak", "say": line})
+        # Realita mutes what it speaks after a cut until it has been quiet a while
+        # or a line replaces the cut. An appended line would be spoken unheard.
+        replace, self._cut = self._cut, False
+        await self._direct(replace, {"speech": "speak", "say": line})
 
     async def cut(self) -> None:
         """Replace every entry not yet spoken with silence, from the next chunk."""
+        self._cut = True
         await self._direct(True, {"speech": "silent"})
 
     async def _direct(self, replace: bool, entry: dict[str, str]) -> None:
