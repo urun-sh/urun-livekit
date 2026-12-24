@@ -174,6 +174,9 @@ class Room:
                 callback("gone")
 
 
+RECEIVER = _performer.Receiver
+
+
 class Tap:
     """Stands in for the media tap: a picture arrives once the grant does."""
 
@@ -197,7 +200,7 @@ class Tap:
     async def read(self):
         await asyncio.Event().wait()
 
-    decode_video = read
+    decode_video = watch = read
 
     async def close(self):
         self.closed = True
@@ -319,6 +322,23 @@ async def test_a_lost_connection_releases_the_session_and_is_reported(tap, cause
         await asyncio.wait_for(hub.closed.wait(), 5)
         with pytest.raises(RealitaError, match=match):
             await show.say("one")
+
+    assert tap.instances[0].closed
+
+
+@pytest.mark.asyncio
+async def test_media_that_stops_ends_the_performance_and_the_line_waiting_on_it(tap, monkeypatch):
+    monkeypatch.setattr(_performer, "_MEDIA_GAP", 1)
+    monkeypatch.setattr(tap, "watch", RECEIVER.watch)
+    monkeypatch.setattr(tap, "_packets", 3, raising=False)
+    async with Hub() as hub:
+        show = performer(hub, speech_timeout=30)
+        await asyncio.wait_for(show.start(Room()), 10)
+        with pytest.raises(RealitaError, match="media stopped"):
+            await asyncio.wait_for(show.say("one"), 10)
+        with pytest.raises(RealitaError, match="media stopped"):
+            await show.wait_closed()
+        await asyncio.wait_for(hub.closed.wait(), 5)
 
     assert tap.instances[0].closed
 

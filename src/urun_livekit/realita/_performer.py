@@ -64,6 +64,9 @@ _LINES_GAP = 4.0
 _CUT_MIN = 0.7
 # Silence, after that, which shows that the interrupted speech is over.
 _CUT_QUIET = 0.3
+# Seconds without a packet on either track after which the media has stopped:
+# Realita sends both all the time, silent or not.
+_MEDIA_GAP = 5
 
 
 class RealitaError(RuntimeError):
@@ -318,8 +321,8 @@ class Receiver:
         self._await_keyframe = False
         self._last_audio: int | None = None
         self._last_pli = 0.0
+        self._packets = 0
         self.first_video = asyncio.Event()
-
 
     async def start(self) -> None:
         self._process = await asyncio.create_subprocess_exec(
@@ -354,6 +357,8 @@ class Receiver:
             while True:
                 kind, size = struct.unpack(">BI", await stream.readexactly(5))
                 payload = await stream.readexactly(size)
+                if kind != _EVENT:
+                    self._packets += 1
                 if kind == _VIDEO_RTP:
                     self._video_packet(payload)
                 elif kind == _AUDIO_RTP:
@@ -362,6 +367,18 @@ class Receiver:
                     self._event(json.loads(payload))
         except asyncio.IncompleteReadError:
             raise RealitaError("media tap exited") from None
+
+    async def watch(self) -> None:
+        """Raise once media that had begun no longer arrives."""
+        await self.first_video.wait()
+        seen, quiet = self._packets, 0
+        while quiet < _MEDIA_GAP:
+            # Counts turns of this loop, so that a loop that was held up is not
+            # taken for media that stopped.
+            await asyncio.sleep(1)
+            quiet = quiet + 1 if self._packets == seen else 0
+            seen = self._packets
+        raise RealitaError(f"Realita's media stopped: nothing arrived for {_MEDIA_GAP} s")
 
     def _event(self, message: dict) -> None:
         name = message.get("event")
@@ -928,6 +945,7 @@ class RealitaPerformer:
                         asyncio.create_task(session.read()),
                         asyncio.create_task(session.presence()),
                         asyncio.create_task(receiver.read()),
+                        asyncio.create_task(receiver.watch()),
                         asyncio.create_task(receiver.decode_video()),
                         asyncio.create_task(video.run()),
                         asyncio.create_task(audio.run()),
