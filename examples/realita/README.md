@@ -160,6 +160,37 @@ soon as your process hears the caller, give the session a `vad` and call
 A session with its own STT and LLM instead of a realtime model works too; it
 needs `tts=voice.tts` only for `session.say()`.
 
+## Reply time
+
+The time from the caller falling silent to Realita's voice in the room adds up
+from these steps, each measured on its own at 1344x768:
+
+| Step | Seconds |
+| --- | --- |
+| The voice agent ends the turn and writes the first sentence | 0.5 to 1.0; up to 1.8 after a short "bye" |
+| Realita waits for its next 0.7 s chunk of video | 0 to 0.7 |
+| Realita generates that chunk and the next one, which completes its sound | 1.4 to 1.7 |
+| Silence at the start of the generated sound | 0.2 to 0.7 |
+| The network, between the caller, the room, your process and Realita | 0.5 to 1.5 |
+| `playout_delay` | 0.5 |
+
+By that sum most replies take 4 to 5 s; no live call has confirmed it. The
+lowest values already add up to 3.1 s, so do not plan on a reply under 3 s at
+this size.
+
+Two settings shorten it:
+
+- `playout_delay=0.2` takes off 0.3 s. It leaves less time to recover a lost
+  video packet, so use it where the network to uRun is short and clean.
+- `params={"resolution": "864x480"}` generates a chunk in a little over half the
+  time. Realita upscales the picture to 1080p unless `vsr` is `False`; it is
+  softer than one generated at 1344x768. The performer has not been run live at
+  this size.
+
+The caller's audio has to reach the voice agent steadily. A connection that
+holds it up for a second sounds like a pause: the voice agent can take it for the
+end of the turn, or end the turn late.
+
 ## Limits
 
 - It is a preview: the API can change between releases.
@@ -167,9 +198,9 @@ needs `tts=voice.tts` only for `session.say()`.
   and at 1344x768 (`params={"vsr": False}`). One live 1080p run, on a 2 vCPU
   machine, froze the picture for 3 s. Loss handling is since checked by
   replaying captured media, not by another live 1080p run.
-- A conversation is verified by one live run at 1344x768. The caller waited 4.9 to
-  13 s for each reply: the first sentence reached Realita 1.6 to 7.5 s after the
-  caller stopped, and Realita took 2.8 to 5.4 s to start speaking it.
+- A conversation is verified by one live run at 1344x768, over a connection that
+  held the audio up for more than a second at a time. The caller waited 4.9 to
+  13 s for each reply.
 - A video packet that is lost and not retransmitted within `playout_delay`
   freezes the picture until the next keyframe.
 - It needs Node.js 22 or newer.
